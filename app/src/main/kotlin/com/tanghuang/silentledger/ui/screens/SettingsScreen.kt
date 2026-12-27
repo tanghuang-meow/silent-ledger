@@ -8,7 +8,10 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +21,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -53,7 +57,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -64,6 +70,8 @@ import com.tanghuang.silentledger.service.CaptureDiagnostics
 import com.tanghuang.silentledger.ui.components.formatCnyFen
 import com.tanghuang.silentledger.ui.theme.AdaptiveSurfaceCard
 import com.tanghuang.silentledger.ui.theme.LocalSilentPalette
+import com.tanghuang.silentledger.util.AppIconManager
+import com.tanghuang.silentledger.util.AppIconOption
 import com.tanghuang.silentledger.util.VivoSystemHelper
 import com.tanghuang.silentledger.weather.BuiltinCities
 import com.tanghuang.silentledger.weather.CityOption
@@ -118,6 +126,7 @@ fun SettingsScreen(
 
     val diagEnabled by CaptureDiagnostics.enabled.collectAsState()
     val diagEntries by CaptureDiagnostics.entries.collectAsState()
+    var activeIcon by remember { mutableStateOf(AppIconManager.currentIcon(context)) }
 
     val backupExportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
@@ -276,6 +285,85 @@ fun SettingsScreen(
                             onClick = { onPreviewWeather(cond) },
                             label = { Text(cond.labelZh, fontSize = 11.sp) },
                         )
+                    }
+                }
+            }
+        }
+
+        // 1.5 Switchable OC Launcher Icon Picker (3 options via activity-alias)
+        item {
+            AdaptiveSurfaceCard {
+                Text(
+                    text = "桌面图标切换（3 款 OC）",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.textPrimary,
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "点选即可实时更换桌面图标，返回桌面稍候 1–2 秒生效。",
+                    fontSize = 12.sp,
+                    color = palette.textMuted,
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    AppIconOption.entries.forEach { option ->
+                        val isSelected = activeIcon == option
+                        val shape = RoundedCornerShape(18.dp)
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(shape)
+                                .clickable {
+                                    if (activeIcon != option) {
+                                        AppIconManager.switchIcon(context, option)
+                                        activeIcon = option
+                                        Toast.makeText(
+                                            context,
+                                            "已切换为「${option.labelZh}」图标，返回桌面稍候 1–2 秒刷新",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                                .border(
+                                    border = if (isSelected) {
+                                        BorderStroke(2.dp, palette.accent)
+                                    } else {
+                                        BorderStroke(0.8.dp, palette.cardBorder)
+                                    },
+                                    shape = shape,
+                                )
+                                .background(
+                                    if (isSelected) palette.accent.copy(alpha = 0.12f) else palette.cardSecondaryFill,
+                                )
+                                .padding(8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Image(
+                                painter = painterResource(id = option.previewRes),
+                                contentDescription = option.labelZh,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(1f)
+                                    .clip(RoundedCornerShape(14.dp)),
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = option.labelZh,
+                                fontSize = 12.sp,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (isSelected) palette.accent else palette.textPrimary,
+                            )
+                            Text(
+                                text = if (isSelected) "${option.subtitleZh} · 当前" else option.subtitleZh,
+                                fontSize = 10.sp,
+                                color = palette.textMuted,
+                            )
+                        }
                     }
                 }
             }
