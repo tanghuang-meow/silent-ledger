@@ -17,13 +17,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -37,7 +36,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,7 +59,7 @@ import com.tanghuang.silentledger.core.model.EntrySource
 import com.tanghuang.silentledger.core.model.EntryType
 import com.tanghuang.silentledger.core.model.LedgerEntry
 import com.tanghuang.silentledger.data.SilentLedgerUiState
-import com.tanghuang.silentledger.ui.components.DefaultCategories
+import com.tanghuang.silentledger.ui.components.UiCategories
 import com.tanghuang.silentledger.ui.components.WeeklySpendBarChart
 import com.tanghuang.silentledger.ui.components.formatCnyFen
 import com.tanghuang.silentledger.ui.components.formatEntryTime
@@ -65,15 +67,20 @@ import com.tanghuang.silentledger.ui.components.formatOriginalMoney
 import com.tanghuang.silentledger.ui.components.sourceBadgeLabel
 import com.tanghuang.silentledger.ui.theme.AdaptiveSurfaceCard
 import com.tanghuang.silentledger.ui.theme.LocalSilentPalette
+import kotlinx.coroutines.flow.Flow
 import java.util.Calendar
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun DashboardScreen(
     state: SilentLedgerUiState,
+    observeSourcesForEntry: (String) -> Flow<List<EntrySource>>,
+    previewRuleForEntry: suspend (LedgerEntry, String) -> Int,
     onOpenReview: () -> Unit,
     onOpenSettings: () -> Unit,
-    onUpdateEntry: (entryId: String, categoryId: String, note: String, rememberRule: Boolean) -> Unit,
+    onSeedSampleData: () -> Unit,
+    onUpdateEntryCategory: (entry: LedgerEntry, categoryId: String, rememberRule: Boolean, applyToHistory: Boolean) -> Unit,
+    onLinkRefundToExpense: (refundId: String, expenseId: String) -> Unit,
     onDeleteEntry: (entryId: String) -> Unit,
     onAddManualEntry: (merchant: String, amount: String, currency: CurrencyCode, categoryId: String, type: EntryType, account: String, note: String) -> Unit,
     bottomPadding: PaddingValues,
@@ -161,9 +168,10 @@ fun DashboardScreen(
                     .fillMaxWidth()
                     .padding(top = 6.dp, bottom = 2.dp),
             ) {
+                val appliedRefund = state.metrics.appliedRefundCnyFen
                 Text(
                     text = "${state.selectedMonth} 月净支出" +
-                        if (state.metrics.refundedCnyFen > 0L) " · 已自动冲减退款 ${formatCnyFen(state.metrics.refundedCnyFen)}" else "",
+                        if (appliedRefund > 0L) " · 已冲减退款 ${formatCnyFen(appliedRefund)}" else "",
                     fontSize = 13.sp,
                     color = palette.textSecondary,
                 )
@@ -214,7 +222,7 @@ fun DashboardScreen(
                     0f
                 }
 
-                AdaptiveSurfaceCard {
+                AdaptiveSurfaceCard(onClick = onOpenSettings) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -239,7 +247,7 @@ fun DashboardScreen(
                         }
                         Column(horizontalAlignment = Alignment.End) {
                             Text(
-                                text = "本月剩 ${safe.remainingDaysInclusive} 天",
+                                text = if (safe.remainingDaysInclusive > 0) "本月剩 ${safe.remainingDaysInclusive} 天" else "已结束月份",
                                 fontSize = 12.sp,
                                 color = palette.textPrimary,
                                 fontWeight = FontWeight.Medium,
@@ -291,6 +299,29 @@ fun DashboardScreen(
                             color = palette.textSecondary,
                             fontWeight = FontWeight.Medium,
                         )
+                    }
+                }
+            } else {
+                AdaptiveSurfaceCard(onClick = onOpenSettings) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "未设置本月预算",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary,
+                            )
+                            Text(
+                                text = "点此设置月预算与固定开销，自动计算每日安全可花额度",
+                                fontSize = 12.sp,
+                                color = palette.textMuted,
+                            )
+                        }
+                        Text(text = "去设置 →", fontSize = 12.sp, color = palette.accent, fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -362,23 +393,35 @@ fun DashboardScreen(
             item {
                 AdaptiveSurfaceCard(secondary = true) {
                     Text(
-                        text = "还没有消费记录",
+                        text = "静默引擎已待命",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Medium,
                         color = palette.textPrimary,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "在「设置」中开启无障碍服务与境外短信权限后，微信/支付宝付款或境外刷卡会自动静默出现在这里。",
+                        text = "在「设置」开启无障碍服务与境外短信权限后，微信/支付宝付款或境外刷卡会自动记录到这里；也可导入历史官方 CSV 账单。",
                         fontSize = 12.sp,
                         color = palette.textMuted,
                     )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Button(onClick = onOpenSettings, modifier = Modifier.weight(1f)) {
+                            Text("vivo 保活向导", fontSize = 12.sp)
+                        }
+                        OutlinedButton(onClick = onSeedSampleData, modifier = Modifier.weight(1f)) {
+                            Text("写入体验样例", fontSize = 12.sp)
+                        }
+                    }
                 }
             }
         } else {
             item {
                 AdaptiveSurfaceCard(secondary = true, contentPadding = 12.dp) {
-                    activeEntries.take(20).forEachIndexed { index, entry ->
+                    activeEntries.take(25).forEachIndexed { index, entry ->
                         if (index > 0) {
                             HorizontalDivider(
                                 modifier = Modifier.padding(vertical = 8.dp),
@@ -387,7 +430,6 @@ fun DashboardScreen(
                         }
                         EntryRowItem(
                             entry = entry,
-                            sources = state.sourcesByEntryId[entry.id].orEmpty(),
                             onClick = { editingEntry = entry },
                         )
                     }
@@ -396,15 +438,28 @@ fun DashboardScreen(
         }
     }
 
-    // Bottom sheet: Edit Category & "以后也这样记"
     val target = editingEntry
     if (target != null) {
+        val sources by remember(target.id) { observeSourcesForEntry(target.id) }.collectAsState(initial = emptyList())
+        val linkableExpenses = remember(activeEntries, target.id) {
+            if (target.type == EntryType.REFUND && target.linkedEntryId == null) {
+                activeEntries.filter { it.type == EntryType.EXPENSE && it.currency == target.currency }.take(8)
+            } else {
+                emptyList()
+            }
+        }
         EditEntryBottomSheet(
             entry = target,
-            sources = state.sourcesByEntryId[target.id].orEmpty(),
+            sources = sources,
+            linkableExpenses = linkableExpenses,
+            previewRule = { catId -> previewRuleForEntry(target, catId) },
             onDismiss = { editingEntry = null },
-            onSave = { catId, note, remember ->
-                onUpdateEntry(target.id, catId, note, remember)
+            onSave = { catId, remember, applyHistory ->
+                onUpdateEntryCategory(target, catId, remember, applyHistory)
+                editingEntry = null
+            },
+            onLinkRefund = { expenseId ->
+                onLinkRefundToExpense(target.id, expenseId)
                 editingEntry = null
             },
             onDelete = {
@@ -428,22 +483,18 @@ fun DashboardScreen(
 @Composable
 private fun EntryRowItem(
     entry: LedgerEntry,
-    sources: List<EntrySource>,
     onClick: () -> Unit,
 ) {
     val palette = LocalSilentPalette.current
-    val category = DefaultCategories.byId(entry.categoryId)
+    val category = UiCategories.byId(entry.categoryId)
     val isRefund = entry.type == EntryType.REFUND
     val isIncome = entry.type == EntryType.INCOME
+    val isEstimatedFx = entry.currency != CurrencyCode.CNY && entry.fxRateSource == "builtin-estimate"
+
     val amountText = when (entry.type) {
         EntryType.EXPENSE -> "-${formatCnyFen(entry.amountCnyFen)}"
         EntryType.REFUND, EntryType.INCOME -> "+${formatCnyFen(entry.amountCnyFen)}"
         else -> formatCnyFen(entry.amountCnyFen)
-    }
-    val sourceHint = when {
-        sources.size >= 2 -> "双来源已合并 · ${entry.accountName}"
-        sources.size == 1 -> "${sourceBadgeLabel(sources.first().sourceType)} · ${entry.accountName}"
-        else -> entry.accountName
     }
 
     Row(
@@ -458,16 +509,16 @@ private fun EntryRowItem(
             modifier = Modifier
                 .size(40.dp)
                 .clip(RoundedCornerShape(13.dp))
-                .background(Color(category.colorHex).copy(alpha = 0.20f)),
+                .background(Color(category.colorHex).copy(alpha = 0.22f)),
             contentAlignment = Alignment.Center,
         ) {
-            Text(text = category.iconKey, fontSize = 18.sp)
+            Text(text = UiCategories.emojiFor(category), fontSize = 18.sp)
         }
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 Text(
                     text = entry.merchant,
@@ -480,30 +531,30 @@ private fun EntryRowItem(
                 )
                 if (isRefund) {
                     Text(
-                        text = "冲减",
+                        text = if (entry.linkedEntryId != null) "已冲减" else "待关联退款",
                         fontSize = 10.sp,
-                        color = palette.positive,
+                        color = if (entry.linkedEntryId != null) palette.positive else palette.warning,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(palette.positive.copy(alpha = 0.16f))
+                            .background((if (entry.linkedEntryId != null) palette.positive else palette.warning).copy(alpha = 0.16f))
                             .padding(horizontal = 5.dp, vertical = 1.dp),
                     )
                 }
-                if (sources.size >= 2) {
+                if (isEstimatedFx) {
                     Text(
-                        text = "已对账",
+                        text = "估算汇率",
                         fontSize = 10.sp,
-                        color = palette.accentSecondary,
+                        color = palette.accent,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(palette.accentSecondary.copy(alpha = 0.16f))
+                            .background(palette.accent.copy(alpha = 0.16f))
                             .padding(horizontal = 5.dp, vertical = 1.dp),
                     )
                 }
             }
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = "$sourceHint · ${formatEntryTime(entry.occurredAtEpochMs)}",
+                text = "${category.name} · ${entry.accountName} · ${formatEntryTime(entry.occurredAtEpochMs)}",
                 fontSize = 11.sp,
                 color = palette.textMuted,
                 maxLines = 1,
@@ -540,14 +591,22 @@ private fun EntryRowItem(
 private fun EditEntryBottomSheet(
     entry: LedgerEntry,
     sources: List<EntrySource>,
+    linkableExpenses: List<LedgerEntry>,
+    previewRule: suspend (String) -> Int,
     onDismiss: () -> Unit,
-    onSave: (categoryId: String, note: String, rememberRule: Boolean) -> Unit,
+    onSave: (categoryId: String, rememberRule: Boolean, applyToHistory: Boolean) -> Unit,
+    onLinkRefund: (expenseId: String) -> Unit,
     onDelete: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedCategoryId by remember(entry.id) { mutableStateOf(entry.categoryId) }
-    var note by remember(entry.id) { mutableStateOf(entry.note) }
     var rememberRule by remember(entry.id) { mutableStateOf(false) }
+    var applyToHistory by remember(entry.id) { mutableStateOf(false) }
+    var ruleHitCount by remember(entry.id) { mutableIntStateOf(0) }
+
+    LaunchedEffect(selectedCategoryId) {
+        ruleHitCount = previewRule(selectedCategoryId)
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -565,22 +624,27 @@ private fun EditEntryBottomSheet(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(text = entry.merchant, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    val fxNote = if (entry.currency != CurrencyCode.CNY && entry.fxRateSource == "builtin-estimate") {
+                        " · 内置估算汇率"
+                    } else {
+                        ""
+                    }
                     Text(
-                        text = "${formatCnyFen(entry.amountCnyFen)} · ${entry.accountName}",
+                        text = "${formatCnyFen(entry.amountCnyFen)} · ${entry.accountName}$fxNote",
                         fontSize = 13.sp,
                         color = LocalSilentPalette.current.textMuted,
                     )
                 }
                 IconButton(onClick = onDelete) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除")
+                    Icon(Icons.Rounded.Delete, contentDescription = "软删除")
                 }
             }
 
             if (sources.isNotEmpty()) {
                 Text(
-                    text = "来源凭证：" + sources.joinToString(" + ") {
+                    text = "已记录来源 (${sources.size})：" + sources.joinToString(" + ") {
                         buildString {
                             append(sourceBadgeLabel(it.sourceType))
                             if (!it.externalTradeNo.isNullOrBlank()) append(" #${it.externalTradeNo!!.takeLast(6)}")
@@ -591,27 +655,35 @@ private fun EditEntryBottomSheet(
                 )
             }
 
+            // Manual refund-to-expense linking when refund is unlinked
+            if (linkableExpenses.isNotEmpty()) {
+                Text(text = "将此笔退款关联到原消费（冲减净支出）", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    linkableExpenses.forEach { exp ->
+                        FilterChip(
+                            selected = false,
+                            onClick = { onLinkRefund(exp.id) },
+                            label = {
+                                Text("${exp.merchant} ${formatCnyFen(exp.amountCnyFen)}", fontSize = 11.sp)
+                            },
+                        )
+                    }
+                }
+            }
+
             Text(text = "选择分类", fontSize = 13.sp, fontWeight = FontWeight.Medium)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                DefaultCategories.all.forEach { cat ->
+                UiCategories.all.forEach { cat ->
                     FilterChip(
                         selected = selectedCategoryId == cat.id,
                         onClick = { selectedCategoryId = cat.id },
-                        label = { Text("${cat.iconKey} ${cat.name}", fontSize = 12.sp) },
+                        label = { Text("${UiCategories.emojiFor(cat)} ${cat.name}", fontSize = 12.sp) },
                     )
                 }
             }
-
-            OutlinedTextField(
-                value = note,
-                onValueChange = { note = it },
-                label = { Text("备注（可选）") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -622,11 +694,31 @@ private fun EditEntryBottomSheet(
             ) {
                 Checkbox(checked = rememberRule, onCheckedChange = { rememberRule = it })
                 Column {
-                    Text(text = "以后也这样记", fontSize = 14.sp, fontWeight = FontWeight.Medium)
                     Text(
-                        text = "以后遇到「${entry.merchant}」自动归类到「${DefaultCategories.byId(selectedCategoryId).name}」",
+                        text = "以后也这样记" + if (ruleHitCount > 0) "（历史命中 $ruleHitCount 笔）" else "",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = "以后遇到「${entry.merchant}」自动归类到「${UiCategories.byId(selectedCategoryId).name}」",
                         fontSize = 12.sp,
                         color = LocalSilentPalette.current.textMuted,
+                    )
+                }
+            }
+
+            if (rememberRule && ruleHitCount > 1) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { applyToHistory = !applyToHistory },
+                ) {
+                    Checkbox(checked = applyToHistory, onCheckedChange = { applyToHistory = it })
+                    Text(
+                        text = "同时把历史命中的 $ruleHitCount 笔同类账单改到该分类",
+                        fontSize = 13.sp,
                     )
                 }
             }
@@ -639,7 +731,7 @@ private fun EditEntryBottomSheet(
                     Text("取消")
                 }
                 Button(
-                    onClick = { onSave(selectedCategoryId, note, rememberRule) },
+                    onClick = { onSave(selectedCategoryId, rememberRule, applyToHistory) },
                     modifier = Modifier.weight(1.4f),
                 ) {
                     Text("保存修改")
@@ -676,7 +768,7 @@ private fun ManualEntryBottomSheet(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(selected = entryType == EntryType.EXPENSE, onClick = { entryType = EntryType.EXPENSE }, label = { Text("支出") })
-                FilterChip(selected = entryType == EntryType.REFUND, onClick = { entryType = EntryType.REFUND }, label = { Text("退款冲减") })
+                FilterChip(selected = entryType == EntryType.REFUND, onClick = { entryType = EntryType.REFUND }, label = { Text("退款") })
                 FilterChip(selected = entryType == EntryType.INCOME, onClick = { entryType = EntryType.INCOME }, label = { Text("收入") })
             }
 
@@ -705,11 +797,11 @@ private fun ManualEntryBottomSheet(
             }
 
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                DefaultCategories.all.take(7).forEach { cat ->
+                UiCategories.all.take(8).forEach { cat ->
                     FilterChip(
                         selected = categoryId == cat.id,
                         onClick = { categoryId = cat.id },
-                        label = { Text("${cat.iconKey} ${cat.name}", fontSize = 11.sp) },
+                        label = { Text("${UiCategories.emojiFor(cat)} ${cat.name}", fontSize = 11.sp) },
                     )
                 }
             }
@@ -736,7 +828,7 @@ private fun ManualEntryBottomSheet(
                 enabled = amount.toDoubleOrNull()?.let { it > 0.0 } == true,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("保存记录")
+                Text("保存到本地账本")
             }
         }
     }

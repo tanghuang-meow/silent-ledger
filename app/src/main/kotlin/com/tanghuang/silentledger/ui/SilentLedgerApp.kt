@@ -49,6 +49,7 @@ import com.tanghuang.silentledger.ui.theme.LocalSilentPalette
 import com.tanghuang.silentledger.ui.theme.SilentLedgerTheme
 import com.tanghuang.silentledger.ui.theme.resolveIsNightNocturne
 import com.tanghuang.silentledger.ui.weather.LiveWeatherBackground
+import com.tanghuang.silentledger.weather.WeatherCondition
 import kotlinx.coroutines.delay
 
 enum class AppTab(val label: String) {
@@ -64,7 +65,6 @@ fun SilentLedgerApp(controller: LedgerUiController) {
     var currentTab by rememberSaveable { mutableStateOf(AppTab.DASHBOARD) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Automatically re-check vivo Accessibility & SMS permission statuses whenever user returns from Settings
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -75,17 +75,16 @@ fun SilentLedgerApp(controller: LedgerUiController) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Auto-dismiss transient status toast
     LaunchedEffect(state.statusBannerMessage) {
         if (state.statusBannerMessage != null) {
-            delay(3200L)
+            delay(3600L)
             controller.dismissBanner()
         }
     }
 
     val isNightNocturne = resolveIsNightNocturne(
         mode = state.themeMode,
-        isDaylight = state.weather.isDaylight && state.previewWeatherOverride != com.tanghuang.silentledger.weather.WeatherCondition.CLEAR_NIGHT,
+        isDaylight = state.weather.isDaylight && state.previewWeatherOverride != WeatherCondition.CLEAR_NIGHT,
     )
 
     SilentLedgerTheme(
@@ -93,10 +92,8 @@ fun SilentLedgerApp(controller: LedgerUiController) {
         isNightNocturne = isNightNocturne,
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // Full edge-to-edge live animated weather background
             LiveWeatherBackground(condition = state.effectiveWeatherCondition)
 
-            // Main screen content inset cleanly below status bar
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -106,9 +103,13 @@ fun SilentLedgerApp(controller: LedgerUiController) {
                 when (currentTab) {
                     AppTab.DASHBOARD -> DashboardScreen(
                         state = state,
+                        observeSourcesForEntry = controller::observeSourcesForEntry,
+                        previewRuleForEntry = controller::previewRuleForEntry,
                         onOpenReview = { currentTab = AppTab.REVIEW },
                         onOpenSettings = { currentTab = AppTab.SETTINGS },
-                        onUpdateEntry = controller::updateEntryCategory,
+                        onSeedSampleData = controller::seedSampleDataForPreview,
+                        onUpdateEntryCategory = controller::updateEntryCategory,
+                        onLinkRefundToExpense = controller::linkRefundToExpense,
                         onDeleteEntry = controller::softDeleteEntry,
                         onAddManualEntry = controller::addManualEntry,
                         bottomPadding = contentBottom,
@@ -124,9 +125,11 @@ fun SilentLedgerApp(controller: LedgerUiController) {
                         state = state,
                         onMergeDuplicate = controller::mergeDuplicateCandidate,
                         onKeepBothDuplicate = controller::keepBothDuplicateCandidate,
+                        onDeferDuplicate = controller::deferDuplicateCandidate,
                         onToggleRule = controller::toggleRule,
+                        onApplyRuleToHistory = controller::applyRuleToHistory,
                         onDeleteRule = controller::deleteRule,
-                        onBillFilePicked = controller::notifyBillFileSelected,
+                        onImportCsv = controller::importOfficialCsv,
                         bottomPadding = contentBottom,
                     )
 
@@ -142,14 +145,14 @@ fun SilentLedgerApp(controller: LedgerUiController) {
                         onToggleFixedExpense = controller::toggleFixedExpense,
                         onDeleteFixedExpense = controller::deleteFixedExpense,
                         onRefreshVivoHealth = controller::refreshVivoHealth,
-                        onClearSampleData = controller::clearSampleData,
+                        onSeedSampleData = controller::seedSampleDataForPreview,
                         onExportJson = controller::exportBackupJson,
+                        onImportJson = controller::importBackupJson,
                         bottomPadding = contentBottom,
                     )
                 }
             }
 
-            // Subtle in-app feedback toast (never a system notification!)
             AnimatedVisibility(
                 visible = state.statusBannerMessage != null,
                 enter = fadeIn(),
@@ -174,7 +177,6 @@ fun SilentLedgerApp(controller: LedgerUiController) {
                 }
             }
 
-            // Floating Glass / Obsidian Pill Bottom Navigation
             FloatingBottomNavBar(
                 currentTab = currentTab,
                 pendingReviewCount = state.pendingDuplicates.size,

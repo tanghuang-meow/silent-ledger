@@ -4,34 +4,98 @@ import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.tanghuang.silentledger.SilentLedgerApplication
+import com.tanghuang.silentledger.core.engine.AccessibilitySessionDebouncer
 import com.tanghuang.silentledger.core.model.ScreenSnapshot
 import com.tanghuang.silentledger.core.model.UiNodeSnapshot
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Silent, zero-overlay AccessibilityService scoped strictly to WeChat & Alipay.
- * Extracts a pure-Kotlin ScreenSnapshot and delegates all parsing/deduplication to :core:engine.
+ *
+ * Lifecycle guarantees per core/README.md:
+ * - Single AccessibilitySessionDebouncer reused across service lifetime (never reset per frame,
+ *   preserving the 45s cooldown table).
+ * - Two consistent frames emit immediately; a single frame flushes after settleMs (500ms).
+ * - New frames cancel prior flush timers; leaving WeChat/Alipay cancels pending flush timers.
+ * - Never persists or logs raw screen trees.
  */
 class SilentAccessibilityService : AccessibilityService() {
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString() ?: return
-        if (pkg != WECHAT_PACKAGE && pkg != ALIPAY_PACKAGE) return
-        val root = rootInActiveWindow ?: return
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val serialDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val serviceScope = CoroutineScope(SupervisorJob() + serialDispatcher)
 
+    private val debouncer = AccessibilitySessionDebouncer()
+    private var pendingFlushJob: Job? = null
+
+    private val repository by lazy {
+        (application as SilentLedgerApplication).repository
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val pkg = event?.packageName?.toString()
+        if (pkg != WECHAT_PACKAGE && pkg != ALIPAY_PACKAGE) {
+            cancelPendingFlush()
+            return
+        }
+
+        val root = rootInActiveWindow ?: return
+        val capturedAt = System.currentTimeMillis()
+        val windowClass = event.className?.toString()
         val nodes = ArrayList<UiNodeSnapshot>(64)
         collectNodes(root, nodes, maxNodes = 256)
-        @Suppress("UNUSED_VARIABLE")
+        if (nodes.isEmpty()) return
+
         val snapshot = ScreenSnapshot(
             packageName = pkg,
-            windowClassName = event.className?.toString(),
-            capturedAtEpochMs = System.currentTimeMillis(),
+            windowClassName = windowClass,
+            capturedAtEpochMs = capturedAt,
             nodes = nodes,
         )
-        // Core engine parser + Room repository ingestion wired in integration milestone.
+
+        serviceScope.launch {
+            pendingFlushJob?.cancel()
+            pendingFlushJob = null
+
+            val emitted = debouncer.offer(snapshot)
+            if (emitted != null) {
+                runCatching { repository.ingestDraft(emitted) }
+                return@launch
+            }
+
+            pendingFlushJob = serviceScope.launch {
+                delay(debouncer.settleMs)
+                val flushed = debouncer.flush(System.currentTimeMillis())
+                if (flushed != null) {
+                    runCatching { repository.ingestDraft(flushed) }
+                }
+            }
+        }
     }
 
     override fun onInterrupt() {
-        // No-op: pure silent observer.
+        cancelPendingFlush()
+    }
+
+    override fun onDestroy() {
+        cancelPendingFlush()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun cancelPendingFlush() {
+        serviceScope.launch {
+            pendingFlushJob?.cancel()
+            pendingFlushJob = null
+        }
     }
 
     private fun collectNodes(

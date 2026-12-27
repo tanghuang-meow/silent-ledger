@@ -15,12 +15,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Both Style A (rich sky canvas) & Style C (OLED obsidian) use crisp light status bar icons
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
-        controller = LedgerUiController(applicationContext)
+        val app = application as SilentLedgerApplication
+        controller = LedgerUiController(
+            appContext = applicationContext,
+            repository = app.repository,
+        )
         setContent {
             SilentLedgerApp(controller = controller)
         }

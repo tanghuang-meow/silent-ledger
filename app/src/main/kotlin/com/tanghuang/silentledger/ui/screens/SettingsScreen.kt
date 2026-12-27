@@ -24,7 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -43,6 +43,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tanghuang.silentledger.core.model.FixedExpenseItem
 import com.tanghuang.silentledger.data.SilentLedgerUiState
 import com.tanghuang.silentledger.ui.components.formatCnyFen
 import com.tanghuang.silentledger.ui.theme.AdaptiveSurfaceCard
@@ -61,6 +63,9 @@ import com.tanghuang.silentledger.weather.BuiltinCities
 import com.tanghuang.silentledger.weather.CityOption
 import com.tanghuang.silentledger.weather.VisualThemeMode
 import com.tanghuang.silentledger.weather.WeatherCondition
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -71,21 +76,24 @@ fun SettingsScreen(
     onSearchCities: suspend (String) -> List<CityOption>,
     onRefreshWeather: () -> Unit,
     onPreviewWeather: (WeatherCondition?) -> Unit,
-    onUpdateBudget: (Long) -> Unit,
+    onUpdateBudget: (Long?) -> Unit,
     onAddFixedExpense: (title: String, amountFen: Long, dueDay: Int, keyword: String?) -> Unit,
-    onToggleFixedExpense: (String) -> Unit,
+    onToggleFixedExpense: (FixedExpenseItem) -> Unit,
     onDeleteFixedExpense: (String) -> Unit,
     onRefreshVivoHealth: () -> Unit,
-    onClearSampleData: () -> Unit,
-    onExportJson: () -> String,
+    onSeedSampleData: () -> Unit,
+    onExportJson: suspend () -> String,
+    onImportJson: (String) -> Unit,
     bottomPadding: PaddingValues,
 ) {
     val palette = LocalSilentPalette.current
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
 
     var showCityDialog by remember { mutableStateOf(false) }
     var showBudgetDialog by remember { mutableStateOf(false) }
     var showAddFixedDialog by remember { mutableStateOf(false) }
+    var pendingRestoreJson by remember { mutableStateOf<String?>(null) }
 
     val smsPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -97,9 +105,31 @@ fun SettingsScreen(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri: Uri? ->
         if (uri != null) {
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(onExportJson().toByteArray(Charsets.UTF_8))
+            coroutineScope.launch {
+                runCatching {
+                    val jsonText = onExportJson()
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(jsonText.toByteArray(Charsets.UTF_8))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            coroutineScope.launch {
+                val content = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    }.getOrNull()
+                }
+                if (!content.isNullOrBlank()) {
+                    pendingRestoreJson = content
                 }
             }
         }
@@ -139,7 +169,7 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "动态天气与 A+C 昼夜外观",
                             fontSize = 15.sp,
@@ -228,7 +258,7 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(12.dp))
                 PermissionCheckRow(
                     title = "1. 无障碍服务（抓微信/支付宝支付成功页）",
-                    subtitle = "仅监听微信与支付宝，绝不读聊天内容",
+                    subtitle = "仅监听微信与支付宝，绝不读聊天内容或历史账单页",
                     granted = h.isAccessibilityEnabled,
                     actionLabel = if (h.isAccessibilityEnabled) "已开启" else "去开启",
                     onAction = { VivoSystemHelper.openAccessibilitySettings(context) },
@@ -236,7 +266,7 @@ fun SettingsScreen(
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = palette.divider)
                 PermissionCheckRow(
                     title = "2. 短信读取权限（仅解析境外银行动账）",
-                    subtitle = "验证码/广告/国内营销短信会被引擎立即丢弃",
+                    subtitle = "验证码/广告/国内营销短信会被引擎立即丢弃，不留原短信",
                     granted = h.isSmsGranted,
                     actionLabel = if (h.isSmsGranted) "已授权" else "授权",
                     onAction = { smsPermissionLauncher.launch(Manifest.permission.RECEIVE_SMS) },
@@ -268,21 +298,23 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "月预算与固定开销预留",
+                            text = "${state.selectedMonth} 月预算与固定开销预留",
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary,
                         )
                         Text(
-                            text = "月总预算：${formatCnyFen(state.monthlyBudgetCnyFen)}（固定项实付后自动解除预留）",
+                            text = state.monthlyBudgetCnyFen?.let {
+                                "月总预算：${formatCnyFen(it)}（固定项实付后自动解除预留）"
+                            } ?: "暂未设置本月预算",
                             fontSize = 12.sp,
                             color = palette.textMuted,
                         )
                     }
                     TextButton(onClick = { showBudgetDialog = true }) {
-                        Text("改预算")
+                        Text("设置")
                     }
                 }
 
@@ -301,9 +333,9 @@ fun SettingsScreen(
                                 color = palette.textMuted,
                             )
                         }
-                        Switch(checked = item.enabled, onCheckedChange = { onToggleFixedExpense(item.id) })
+                        Switch(checked = item.enabled, onCheckedChange = { onToggleFixedExpense(item) })
                         IconButton(onClick = { onDeleteFixedExpense(item.id) }) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = palette.textMuted)
+                            Icon(Icons.Rounded.Delete, contentDescription = "删除", tint = palette.textMuted)
                         }
                     }
                 }
@@ -315,18 +347,18 @@ fun SettingsScreen(
             }
         }
 
-        // 4. Local Data Sovereignty & Backup
+        // 4. Local Data Sovereignty & Full Backup/Restore
         item {
             AdaptiveSurfaceCard(secondary = true) {
                 Text(
-                    text = "纯本地数据备份",
+                    text = "纯本地全量备份与恢复",
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = palette.textPrimary,
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "账本数据 100% 存储在手机本地，绝不上传云端。联网权限仅用于单向获取 Open-Meteo 城市天气。",
+                    text = "备份为本地明文 JSON，含账单、多来源凭证、规则、预算与复核记忆；记账数据永不上传云端。",
                     fontSize = 12.sp,
                     color = palette.textMuted,
                 )
@@ -336,13 +368,18 @@ fun SettingsScreen(
                         onClick = { backupExportLauncher.launch("silent-ledger-backup.json") },
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("导出 JSON 备份", fontSize = 12.sp)
+                        Text("导出备份", fontSize = 12.sp)
                     }
-                    if (state.isSampleDataLoaded) {
-                        OutlinedButton(onClick = onClearSampleData, modifier = Modifier.weight(1f)) {
-                            Text("清空示例数据", fontSize = 12.sp)
-                        }
+                    OutlinedButton(
+                        onClick = { backupImportLauncher.launch(arrayOf("application/json", "text/*", "*/*")) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("从备份恢复", fontSize = 12.sp)
                     }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                TextButton(onClick = onSeedSampleData, modifier = Modifier.fillMaxWidth()) {
+                    Text("写入体验测试样例（测试图表 / 双来源合并 / 外币 / 退款冲减）", fontSize = 11.sp)
                 }
             }
         }
@@ -361,23 +398,23 @@ fun SettingsScreen(
     }
 
     if (showBudgetDialog) {
-        var budgetYuan by remember { mutableStateOf((state.monthlyBudgetCnyFen / 100L).toString()) }
+        var budgetYuan by remember { mutableStateOf(((state.monthlyBudgetCnyFen ?: 450_000L) / 100L).toString()) }
         AlertDialog(
             onDismissRequest = { showBudgetDialog = false },
-            title = { Text("设置月总预算（元）") },
+            title = { Text("设置 ${state.selectedMonth} 月总预算（元）") },
             text = {
                 OutlinedTextField(
                     value = budgetYuan,
                     onValueChange = { budgetYuan = it.filter { ch -> ch.isDigit() } },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
-                    label = { Text("例如 4500") },
+                    label = { Text("留空则清除预算，例如 4500") },
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val yuan = budgetYuan.toLongOrNull() ?: 0L
-                    if (yuan > 0L) onUpdateBudget(yuan * 100L)
+                    val yuan = budgetYuan.toLongOrNull()
+                    onUpdateBudget(yuan?.let { it * 100L })
                     showBudgetDialog = false
                 }) { Text("保存") }
             },
@@ -431,6 +468,24 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showAddFixedDialog = false }) { Text("取消") }
+            },
+        )
+    }
+
+    val restoreCandidate = pendingRestoreJson
+    if (restoreCandidate != null) {
+        AlertDialog(
+            onDismissRequest = { pendingRestoreJson = null },
+            title = { Text("确认从备份恢复？") },
+            text = { Text("恢复备份将在单个事务中原子替换当前全部本地账本、规则与预算数据。建议先导出当前备份再继续。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onImportJson(restoreCandidate)
+                    pendingRestoreJson = null
+                }) { Text("确认替换恢复") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRestoreJson = null }) { Text("取消") }
             },
         )
     }

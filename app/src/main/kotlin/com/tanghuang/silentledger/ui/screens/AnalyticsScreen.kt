@@ -15,11 +15,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ChevronLeft
-import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -39,8 +38,8 @@ import androidx.compose.ui.unit.sp
 import com.tanghuang.silentledger.data.SilentLedgerUiState
 import com.tanghuang.silentledger.ui.components.CategoryDonutChart
 import com.tanghuang.silentledger.ui.components.CategoryDot
-import com.tanghuang.silentledger.ui.components.DefaultCategories
 import com.tanghuang.silentledger.ui.components.MonthlyHeatmapGrid
+import com.tanghuang.silentledger.ui.components.UiCategories
 import com.tanghuang.silentledger.ui.components.formatCnyFen
 import com.tanghuang.silentledger.ui.theme.AdaptiveSurfaceCard
 import com.tanghuang.silentledger.ui.theme.LocalSilentPalette
@@ -52,7 +51,8 @@ fun AnalyticsScreen(
     bottomPadding: PaddingValues,
 ) {
     val palette = LocalSilentPalette.current
-    val breakdowns = state.metrics.categoryBreakdowns
+    val m = state.metrics
+    val breakdowns = m.categoryBreakdowns
     var selectedCategoryId by remember(breakdowns) {
         mutableStateOf(breakdowns.firstOrNull()?.categoryId)
     }
@@ -60,8 +60,8 @@ fun AnalyticsScreen(
         mutableStateOf<Int?>(null)
     }
 
-    val dailyMap = remember(state.metrics.dailyPoints) {
-        state.metrics.dailyPoints.associate { it.dayOfMonth to it.netExpenseCnyFen }
+    val dailyMap = remember(m.dailyPoints) {
+        m.dailyPoints.associate { it.dayOfMonth to it.netExpenseCnyFen }
     }
     val totalNet = breakdowns.sumOf { it.netExpenseCnyFen }.coerceAtLeast(1L)
     val selectedBreakdown = breakdowns.firstOrNull { it.categoryId == selectedCategoryId }
@@ -91,7 +91,7 @@ fun AnalyticsScreen(
                         color = palette.textPrimary,
                     )
                     Text(
-                        text = "净支出口径（自动扣除关联退款，外币折算人民币）",
+                        text = "按消费日扣除关联退款（含跨月退款）",
                         fontSize = 12.sp,
                         color = palette.textMuted,
                     )
@@ -103,25 +103,36 @@ fun AnalyticsScreen(
                         .background(palette.cardFill),
                 ) {
                     IconButton(onClick = { onShiftMonth(-1) }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Rounded.ChevronLeft, contentDescription = "上个月", tint = palette.textPrimary)
+                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, contentDescription = "上个月", tint = palette.textPrimary)
                     }
                     IconButton(onClick = { onShiftMonth(1) }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Rounded.ChevronRight, contentDescription = "下个月", tint = palette.textPrimary)
+                        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = "下个月", tint = palette.textPrimary)
                     }
                 }
             }
         }
 
-        // Net Summary 3-up strip
+        // Net Summary 3-up strip + cashflow clarity
         item {
             AdaptiveSurfaceCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    MetricColumn(label = "月净支出", value = formatCnyFen(state.metrics.netExpenseCnyFen), highlight = palette.textPrimary)
-                    MetricColumn(label = "已冲减退款", value = formatCnyFen(state.metrics.refundedCnyFen), highlight = palette.positive)
-                    MetricColumn(label = "日均花销", value = formatCnyFen(state.metrics.dailyAverageExpenseCnyFen), highlight = palette.accent)
+                    MetricColumn(label = "月净支出", value = formatCnyFen(m.netExpenseCnyFen), highlight = palette.textPrimary)
+                    MetricColumn(label = "已冲减退款", value = formatCnyFen(m.appliedRefundCnyFen), highlight = palette.positive)
+                    MetricColumn(label = "日均花销", value = formatCnyFen(m.dailyAverageExpenseCnyFen), highlight = palette.accent)
+                }
+                if (m.refundedCnyFen != m.appliedRefundCnyFen || m.unlinkedRefundCount > 0 || m.uncategorizedCount > 0) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    val hints = buildList {
+                        if (m.refundedCnyFen != m.appliedRefundCnyFen) {
+                            add("本月实际回款退款 ${formatCnyFen(m.refundedCnyFen)}")
+                        }
+                        if (m.unlinkedRefundCount > 0) add("未关联退款 ${m.unlinkedRefundCount} 笔")
+                        if (m.uncategorizedCount > 0) add("待分类 ${m.uncategorizedCount} 笔")
+                    }.joinToString(" · ")
+                    Text(text = hints, fontSize = 11.sp, color = palette.textMuted)
                 }
             }
         }
@@ -155,7 +166,7 @@ fun AnalyticsScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             breakdowns.take(6).forEach { item ->
-                                val cat = DefaultCategories.byId(item.categoryId)
+                                val cat = UiCategories.byId(item.categoryId)
                                 val isSel = selectedCategoryId == item.categoryId
                                 val pct = ((item.netExpenseCnyFen * 100) / totalNet).toInt()
                                 Row(
@@ -197,7 +208,7 @@ fun AnalyticsScreen(
         // Merchant Leaderboard Drill-Down
         if (selectedBreakdown != null) {
             item {
-                val cat = DefaultCategories.byId(selectedBreakdown.categoryId)
+                val cat = UiCategories.byId(selectedBreakdown.categoryId)
                 val maxMerchant = (selectedBreakdown.topMerchants.maxOfOrNull { it.netExpenseCnyFen } ?: 1L).coerceAtLeast(1L)
 
                 AdaptiveSurfaceCard(secondary = true) {
@@ -207,7 +218,7 @@ fun AnalyticsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "${cat.iconKey} ${cat.name} · 商户消费排行",
+                            text = "${UiCategories.emojiFor(cat)} ${cat.name} · 商户消费排行",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary,
@@ -220,20 +231,20 @@ fun AnalyticsScreen(
                     }
                     Spacer(modifier = Modifier.height(12.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        selectedBreakdown.topMerchants.forEach { m ->
-                            val frac = (m.netExpenseCnyFen.toFloat() / maxMerchant.toFloat()).coerceIn(0.08f, 1f)
+                        selectedBreakdown.topMerchants.take(6).forEach { merchant ->
+                            val frac = (merchant.netExpenseCnyFen.toFloat() / maxMerchant.toFloat()).coerceIn(0.08f, 1f)
                             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Text(
-                                        text = "${m.merchant} (${m.transactionCount}笔)",
+                                        text = "${merchant.merchant} (${merchant.transactionCount}笔)",
                                         fontSize = 13.sp,
                                         color = palette.textPrimary,
                                     )
                                     Text(
-                                        text = formatCnyFen(m.netExpenseCnyFen),
+                                        text = formatCnyFen(merchant.netExpenseCnyFen),
                                         style = TextStyle(
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.SemiBold,
@@ -294,7 +305,7 @@ fun AnalyticsScreen(
                 }
                 Spacer(modifier = Modifier.height(12.dp))
                 MonthlyHeatmapGrid(
-                    daysInMonth = state.metrics.dailyPoints.size.coerceAtLeast(28),
+                    daysInMonth = m.dailyPoints.size.coerceAtLeast(28),
                     dailyExpenses = dailyMap,
                     selectedDay = selectedHeatmapDay,
                     onSelectDay = { day -> selectedHeatmapDay = if (selectedHeatmapDay == day) null else day },

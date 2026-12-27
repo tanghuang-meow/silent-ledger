@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -32,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tanghuang.silentledger.core.engine.CategoryBreakdown
 import com.tanghuang.silentledger.core.engine.DailySpendPoint
+import com.tanghuang.silentledger.core.engine.DefaultCategories as CoreCategories
 import com.tanghuang.silentledger.core.model.CategoryDefinition
 import com.tanghuang.silentledger.core.model.CurrencyCode
 import com.tanghuang.silentledger.core.model.Money
@@ -44,21 +44,24 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-object DefaultCategories {
-    val all: List<CategoryDefinition> = listOf(
-        CategoryDefinition("food", "餐饮美食", "🍜", 0xFF38BDF8, 1),
-        CategoryDefinition("drink", "咖啡饮品", "☕", 0xFFF59E0B, 2),
-        CategoryDefinition("shopping", "网购日用", "🛍", 0xFF818CF8, 3),
-        CategoryDefinition("transport", "交通出行", "🚇", 0xFF34D399, 4),
-        CategoryDefinition("overseas", "境外订阅", "🌐", 0xFFFBBF24, 5),
-        CategoryDefinition("housing", "居家固定", "🏠", 0xFFFB7185, 6),
-        CategoryDefinition("health", "医疗健康", "🩺", 0xFF2DD4BF, 7),
-        CategoryDefinition("entertainment", "娱乐休闲", "🎮", 0xFFC084FC, 8),
-        CategoryDefinition("other", "其他未分类", "✦", 0xFF94A3B8, 99),
-    )
+object UiCategories {
+    val all: List<CategoryDefinition> = CoreCategories.all
 
     fun byId(id: String): CategoryDefinition =
         all.firstOrNull { it.id == id } ?: all.last()
+
+    fun emojiFor(category: CategoryDefinition): String = when (category.iconKey) {
+        "restaurant" -> "🍜"
+        "coffee" -> "☕"
+        "train" -> "🚇"
+        "shopping_basket" -> "🧺"
+        "devices" -> "🛍"
+        "house" -> "🏠"
+        "medical_services" -> "🩺"
+        "movie" -> "🎬"
+        "flight" -> "🌐"
+        else -> "✦"
+    }
 }
 
 private val MONEY_FORMAT = DecimalFormat("#,##0.00")
@@ -165,7 +168,6 @@ fun CategoryDonutChart(
             val arcSize = Size(size.width - inset * 2f, size.height - inset * 2f)
             val topLeft = Offset(inset, inset)
 
-            // Track ring
             drawArc(
                 color = palette.divider,
                 startAngle = 0f,
@@ -181,7 +183,7 @@ fun CategoryDonutChart(
                 if (item.netExpenseCnyFen > 0L) {
                     val sweep = (item.netExpenseCnyFen.toFloat() / total.toFloat()) * 360f
                     val gap = if (breakdowns.size > 1) 4f else 0f
-                    val cat = DefaultCategories.byId(item.categoryId)
+                    val cat = UiCategories.byId(item.categoryId)
                     val isDimmed = selectedCategoryId != null && selectedCategoryId != item.categoryId
                     drawArc(
                         color = Color(cat.colorHex).copy(alpha = if (isDimmed) 0.30f else 1f),
@@ -190,7 +192,10 @@ fun CategoryDonutChart(
                         useCenter = false,
                         topLeft = topLeft,
                         size = arcSize,
-                        style = Stroke(width = if (selectedCategoryId == item.categoryId) strokePx + 3f else strokePx, cap = StrokeCap.Round),
+                        style = Stroke(
+                            width = if (selectedCategoryId == item.categoryId) strokePx + 3f else strokePx,
+                            cap = StrokeCap.Round,
+                        ),
                     )
                     startAngle += sweep
                 }
@@ -199,7 +204,7 @@ fun CategoryDonutChart(
 
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                text = if (selected != null) DefaultCategories.byId(selected.categoryId).name else "净支出",
+                text = if (selected != null) UiCategories.byId(selected.categoryId).name else "净支出",
                 fontSize = 11.sp,
                 color = palette.textMuted,
             )
