@@ -71,6 +71,13 @@ internal interface LedgerDao {
     @Query("""SELECT EXISTS(SELECT 1 FROM entries WHERE type='REFUND' AND linkedEntryId IS NULL
         AND deletedAtEpochMs IS NULL)""")
     suspend fun hasUnresolvedRefunds(): Boolean
+    @Query("""SELECT s.fingerprint FROM sources s JOIN entries e ON e.id=s.entryId
+        WHERE s.sourceType=:source AND s.rawTimestampEpochMs=:time AND e.currency=:currency
+        AND e.originalAmountMinor=:amount AND COALESCE(e.originalType, e.type)='REFUND'
+        AND (s.tradeKey=:trade OR (s.externalTradeNo IS NULL AND s.relatedExternalTradeNo=:reference))
+        LIMIT 1""")
+    suspend fun matchingRefund(source: SourceType, time: Long, currency: CurrencyCode, amount: Long,
+        trade: String?, reference: String): String?
     @Query("SELECT * FROM sources WHERE fingerprint=:key OR tradeKey=:trade LIMIT 1")
     suspend fun known(key: String, trade: String?): SourceRow?
     @Query("SELECT * FROM reviews WHERE (draftKey=:key OR tradeKey=:trade) AND status='PENDING' AND deletedAtEpochMs IS NULL LIMIT 1")

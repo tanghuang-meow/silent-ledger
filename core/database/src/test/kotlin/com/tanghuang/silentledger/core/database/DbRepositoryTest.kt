@@ -419,4 +419,30 @@ class DbRepositoryTest {
         assertEquals(901, observeIgnoredEntries().first().size)
         assertTrue(ingestDrafts(emptyList()).isEmpty())
     }
+
+    @Test fun separateMonthsOfPartialRefundsReusingTheOriginalNumberAreNotLost() = exercise {
+        val id = (ingestDraft(bill) as IngestOutcome.Inserted).entryId
+        val first = refund.copy(externalTradeNo = "order", relatedExternalTradeNo = null)
+        val second = first.copy(fingerprint = "refund2", originalAmountMinor = 700,
+            occurredAtEpochMs = first.occurredAtEpochMs + 31L * 86_400_000)
+        assertTrue(ingestDraft(first) is IngestOutcome.Inserted)
+        assertTrue(ingestDrafts(listOf(second)).single() is IngestOutcome.Inserted)
+        val refunds = observeActiveEntries().first().filter { it.linkedEntryId == id }
+        assertEquals(1200, refunds.sumOf { it.amountCnyFen })
+        assertEquals(3, importBackupJson(exportBackupJson()))
+        assertTrue(ingestDrafts(listOf(first, second)).all { it is IngestOutcome.Skipped })
+    }
+
+    @Test fun sharedPurchaseNumberMatchesOldRefundAndTombstoneAfterFormatChange() = exercise {
+        val credit = refund.copy(externalTradeNo = "order", relatedExternalTradeNo = null)
+        val creditId = (ingestDraft(credit) as IngestOutcome.Inserted).entryId
+        ingestDraft(bill)
+        val combined = credit.copy(fingerprint = "combined", externalTradeNo = null, relatedExternalTradeNo = "order")
+        assertTrue(ingestDraft(combined) is IngestOutcome.Skipped)
+        softDeleteEntry(creditId)
+        assertTrue(ingestDrafts(listOf(combined)).single() is IngestOutcome.Skipped)
+        val next = credit.copy(fingerprint = "later", occurredAtEpochMs = credit.occurredAtEpochMs + 1_000_000)
+        assertTrue(ingestDraft(next) is IngestOutcome.Inserted)
+        assertEquals(2, observeActiveEntries().first().size)
+    }
 }

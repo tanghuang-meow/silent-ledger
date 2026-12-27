@@ -50,7 +50,9 @@ internal class BillCsvReader(private val text: String) {
         while (offset < text.length) {
             val end = text.indexOfAny(breaks, offset).let { if (it < 0) text.length else it }
             val candidate = text.substring(offset, end)
-            if ("交易对方" in candidate && "金额" in candidate && ',' in candidate) {
+            if (',' in candidate && '额' in candidate && '方' in candidate &&
+                isStatementHeading(candidate.split(',', limit = 66).map { it.trim().trim('"') })
+            ) {
                 return next() ?: break
             }
             offset = end

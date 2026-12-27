@@ -34,15 +34,35 @@ internal class Ingestion(
 ) {
     private var mayHaveUnlinkedRefunds = true
 
-    suspend fun ingest(draft: ParsedTransactionDraft): IngestOutcome {
+    // In separate monthly exports a refund may carry the *purchase* ID in its
+    // trade column. It is then a link, not a unique refund ID. Preserve the exact
+    // source fingerprint so replaying that row alone or with its purchase is idempotent.
+    private suspend fun prepare(draft: ParsedTransactionDraft): ParsedTransactionDraft {
         val d = ignore.apply(draft.checked())
+        if ((d.originalType ?: d.type) != EntryType.REFUND ||
+            (d.sourceType != SourceType.ALIPAY_BILL_IMPORT && d.sourceType != SourceType.WECHAT_BILL_IMPORT) ||
+            (d.externalTradeNo != null && d.relatedExternalTradeNo != null)
+        ) return d
+        val reference = d.externalTradeNo ?: d.relatedExternalTradeNo ?: return d
+        val prior = dao.matchingRefund(d.sourceType, d.occurredAtEpochMs, d.currency, d.originalAmountMinor,
+            d.sourceType.tradeKey(reference, EntryType.REFUND), reference)
+        if (prior != null) return d.copy(fingerprint = prior)
+        if (d.externalTradeNo == null) return d
+        val purchase = dao.purchases(d.sourceType.tradeKey(reference), null).singleOrNull()?.entry
+        return if (purchase != null && purchase.currency == d.currency &&
+            purchase.occurredAtEpochMs <= d.occurredAtEpochMs + 120_000L
+        ) d.copy(externalTradeNo = null, relatedExternalTradeNo = d.externalTradeNo) else d
+    }
+
+    suspend fun ingest(draft: ParsedTransactionDraft): IngestOutcome {
+        val d = prepare(draft)
         return existing(d.fingerprint, d.sourceType.tradeKey(d.externalTradeNo, d.originalType ?: d.type))
             ?: record(d, dedup)
     }
 
     /** Reserve only new identities before matching. No second pass over the database is needed. */
     suspend fun ingestAll(drafts: List<ParsedTransactionDraft>): List<IngestOutcome> {
-        val rows = drafts.map { ignore.apply(it.checked()) }
+        val rows = drafts.map { prepare(it) }
         val tradeKeys = rows.map { it.sourceType.tradeKey(it.externalTradeNo, it.originalType ?: it.type) }
         val fingerprints = HashMap<String, IngestOutcome.Skipped>()
         val trades = HashMap<String, IngestOutcome.Skipped>()

@@ -221,4 +221,37 @@ class XlsxStatementTest {
         assertTrue(result.drafts.isEmpty())
         assertTrue("共享文本引用过多" in result.warnings.single(), result.warnings.toString())
     }
+
+    @Test fun anIntactSheetInATruncatedZipIsNotACompleteStatement() {
+        val book = file(row())
+        reject(book.copyOf(book.size - 1))
+        reject(book.copyOf(book.size - 22))
+    }
+
+    @Test fun validArchiveCommentAndMetadataMentioningMoneyDoNotMaskTheHeader() {
+        val book = zip {
+            setComment("local statement")
+            part(sheetPath, table("<row>" + text("说明：交易对方、金额") + "</row>" + header(wx) + row()))
+        }
+        assertEquals(2450L, parser.parse(book).drafts.single().originalAmountMinor)
+    }
+
+    @Test fun whitespacePaddedExcelDateHeadingStillConvertsSerialWithoutStyle() {
+        val book = zip { part(sheetPath, table(header(wx.replace("交易时间", "交易 时间")) + row())) }
+        assertEquals(expectedTime, parser.parse(book).drafts.single().occurredAtEpochMs)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["2026-12-27T09:02:32Z", "2026-12-27T17:02:32.000+08:00", "2026-12-27T17:02:32.000"])
+    fun excelDateCellUsesOffsetOrShanghaiLocalTime(stamp: String) {
+        val data = row().replace("""s="0"><v>46383.71009""", """t="d"><v>$stamp""")
+        assertEquals(expectedTime, parser.parse(file(data)).drafts.single().occurredAtEpochMs)
+    }
+
+    @Test fun scientificIdentifierCannotSilentlyReplaceAnExactLongOrderNumber() {
+        val broken = row().replace("""t="str"><v>000077&#x9;""", """t="n"><v>1.23456789012345E+27""")
+        val parsed = parser.parse(file(broken + row(line = 5)))
+        assertEquals(1, parsed.skippedRows)
+        assertEquals("000077", parsed.drafts.single().externalTradeNo)
+    }
 }
