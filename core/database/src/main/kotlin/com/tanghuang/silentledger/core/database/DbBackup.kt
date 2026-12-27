@@ -1,6 +1,7 @@
 package com.tanghuang.silentledger.core.database
 
 import com.tanghuang.silentledger.core.engine.DefaultCategoryRuleEngine
+import com.tanghuang.silentledger.core.engine.IgnoreRuleEngine
 import com.tanghuang.silentledger.core.model.*
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -12,7 +13,7 @@ internal fun FixedExpenseItem.validate() {
     require(dueDayOfMonth in 1..31 && amountCnyFen > 0)
 }
 
-private const val FORMAT_VERSION = 1
+private const val FORMAT_VERSION = 2
 private val codec = Json { encodeDefaults = true }
 
 /** A backup is a complete replacement, never a best-effort merge. No network or file access. */
@@ -26,6 +27,7 @@ internal data class LedgerBackup(
     val fixedExpenses: List<FixedExpenseItem>,
     val keptBoth: List<KeptPairRow>,
     val budgets: List<BudgetRow>,
+    val ignoreRules: List<IgnoreRule>? = null, // absent only in the original v1 format
 ) {
     fun encode(): String = codec.encodeToString(this)
 
@@ -33,7 +35,7 @@ internal data class LedgerBackup(
         suspend fun snapshot(dao: LedgerDao) = LedgerBackup(
             FORMAT_VERSION, dao.entries().map { it.entry }, dao.sources().map { it.source },
             dao.reviews().map { it.review }, dao.rules().map { it.rule }, dao.fixed().map { it.item },
-            dao.pairs(), dao.budgets(),
+            dao.pairs(), dao.budgets(), dao.ignoreRules().map { it.rule },
         )
 
         fun decode(json: String): LedgerBackup {
@@ -42,7 +44,8 @@ internal data class LedgerBackup(
             } catch (_: IllegalArgumentException) {
                 throw IllegalArgumentException("备份格式不完整或损坏")
             }
-            require(snapshot.version == FORMAT_VERSION) { "不支持该版本的账本备份" }
+            require(snapshot.version in 1..FORMAT_VERSION) { "不支持该版本的账本备份" }
+            require((snapshot.version == 1) == (snapshot.ignoreRules == null)) { "隔离规则备份不完整" }
             snapshot.validate()
             return snapshot
         }
@@ -64,6 +67,8 @@ internal data class LedgerBackup(
         fixedExpenses.unique { it.id }
         keptBoth.unique { it.pairFingerprint }
         budgets.unique { it.id }
+        ignoreRules.orEmpty().unique { it.id }
+        ignoreRules.orEmpty().forEach(IgnoreRuleEngine::validate)
 
         val byId = entries.associateBy { it.id }
         val seenSources = mutableSetOf<String>()
@@ -73,13 +78,18 @@ internal data class LedgerBackup(
             val owner = requireNotNull(byId[s.entryId]) { "来源缺少所属账单" }
             require(s.fingerprint.isNotBlank() && keys.add(s.fingerprint) && s.confidence in 0f..1f)
             require(s.rawTimestampEpochMs in 0..253402300799999L)
-            SourceRow.forEntry(s, owner.type).tradeKey?.let { require(trades.add(it)) }
+            SourceRow.forEntry(s, owner.originalType ?: owner.type).tradeKey?.let { require(trades.add(it)) }
             if (s.deletedAtEpochMs == null) seenSources.add(s.entryId)
         }
         val remaining = mutableMapOf<String, Long>()
         for (e in entries) {
             require(e.merchant.isNotBlank() && e.categoryId.isNotBlank() && e.occurredAtEpochMs in 0..253402300799999L)
-            require(e.originalAmountMinor > 0 && e.amountCnyFen >= 0 && e.fxRateToCnyMicros > 0)
+            require(e.originalAmountMinor >= 0 && e.amountCnyFen >= 0 && e.fxRateToCnyMicros > 0)
+            if (e.originalAmountMinor == 0L) require(version >= 2 && e.amountCnyFen == 0L)
+            require(e.originalType != EntryType.IGNORED)
+            if (e.type == EntryType.IGNORED) {
+                require(version >= 2 && e.originalType != null && !e.ignoreReason.isNullOrBlank())
+            } else require(e.ignoreReason == null)
             require(e.fxRateSource.isNotBlank() && e.reimbursableCnyFen >= 0)
             if (e.currency == CurrencyCode.CNY) {
                 require(e.amountCnyFen == e.originalAmountMinor && e.fxRateToCnyMicros == 1_000_000L)
@@ -101,6 +111,7 @@ internal data class LedgerBackup(
             val e = requireNotNull(byId[review.existingEntryId])
             val d = review.incomingDraft.checked()
             require(e.currency == d.currency && e.originalAmountMinor == d.originalAmountMinor && e.type == d.type)
+            require(d.type != EntryType.IGNORED && d.originalAmountMinor > 0L)
             require(review.score in 0..100 && review.reasons.isNotEmpty())
             if (review.status == ReviewStatus.KEPT_BOTH) require(review.pairFingerprint in kept)
             if (review.status == ReviewStatus.PENDING && review.deletedAtEpochMs == null) {
@@ -128,7 +139,8 @@ internal data class LedgerBackup(
         dao.clearFixed()
         dao.clearBudgets()
         dao.clearPairs()
-        val types = entries.associate { it.id to it.type }
+        dao.clearIgnoreRules()
+        val types = entries.associate { it.id to (it.originalType ?: it.type) }
         entries.forEach { dao.insertEntry(EntryRow(it)) }
         sources.forEach { dao.insertSource(SourceRow.forEntry(it, types.getValue(it.entryId))) }
         reviews.forEach { dao.insertReview(ReviewRow(it)) }
@@ -136,6 +148,7 @@ internal data class LedgerBackup(
         fixedExpenses.forEach { dao.saveFixed(FixedRow(it)) }
         budgets.forEach { dao.saveBudget(it) }
         keptBoth.forEach { dao.remember(it) }
-        return entries.count { it.deletedAtEpochMs == null }
+        ignoreRules.orEmpty().forEach { dao.saveIgnoreRule(IgnoreRow(it)) }
+        return entries.count { it.deletedAtEpochMs == null && it.type != EntryType.IGNORED }
     }
 }

@@ -46,7 +46,10 @@ class AccessibilitySessionDebouncer(
             return null
         }
         val candidate = previous.copy(
-            draft = previous.draft.copy(paymentChannel = draft.paymentChannel ?: previous.draft.paymentChannel),
+            draft = previous.draft.copy(
+                paymentChannel = draft.paymentChannel ?: previous.draft.paymentChannel,
+                note = draft.note.ifBlank { previous.draft.note },
+            ),
         )
         if (now == previous.draft.occurredAtEpochMs) {
             pending = candidate

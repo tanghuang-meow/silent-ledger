@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.EnumSource
 import org.junit.jupiter.params.provider.ValueSource
 
 class DeduplicationTest {
@@ -48,6 +49,60 @@ class DeduplicationTest {
 
     private fun attached(decision: DedupDecision) =
         assertInstanceOf(DedupDecision.AutoAttachSource::class.java, decision).matchedEntryId
+
+    private val store = bill.copy(
+        merchant = "星河文具店", paymentChannel = null, externalTradeNo = null,
+        sourceType = SourceType.JD_ACCESSIBILITY, fingerprint = "store",
+    )
+
+    @ParameterizedTest
+    @EnumSource(SourceType::class, names = ["JD_ACCESSIBILITY", "MEITUAN_ACCESSIBILITY", "DOUYIN_ACCESSIBILITY"])
+    fun eitherWalletAndMerchantPairInBothDirectionsThroughNinetySeconds(shop: SourceType) {
+        for (wallet in listOf(SourceType.WECHAT_ACCESSIBILITY, SourceType.ALIPAY_ACCESSIBILITY)) {
+            for ((first, second) in listOf(wallet to shop, shop to wallet)) {
+                val sources = listOf(payment.copy(sourceType = first))
+                for (offset in listOf(-90_000L, -2000L, 0L, 3000L, 90_000L)) {
+                    val draft = store.copy(sourceType = second, occurredAtEpochMs = time + offset)
+                    assertEquals(entry.id, attached(decide(draft, sources = sources)))
+                }
+                for (offset in listOf(-90_001L, 90_001L)) {
+                    val draft = store.copy(sourceType = second, occurredAtEpochMs = time + offset)
+                    assertEquals(entry.id, review(decide(draft, sources = sources)).existingEntryId)
+                }
+            }
+        }
+    }
+
+    @Test fun handoffRequiresSameAmountCurrencyAndExpenseDirection() {
+        for (draft in listOf(
+            store.copy(originalAmountMinor = 2401),
+            store.copy(currency = CurrencyCode.USD),
+            store.copy(type = EntryType.REFUND),
+            store.copy(type = EntryType.IGNORED, originalType = EntryType.EXPENSE),
+        )) assertEquals(DedupDecision.InsertAsNew, decide(draft))
+        review(decide(store.copy(type = EntryType.INCOME), listOf(entry.copy(type = EntryType.INCOME))))
+        review(decide(store.copy(sourceType = SourceType.ALIPAY_ACCESSIBILITY)))
+        review(decide(store, sources = listOf(payment.copy(sourceType = SourceType.MEITUAN_ACCESSIBILITY))))
+        review(decide(store, sources = listOf(payment.copy(sourceType = SourceType.WECHAT_BILL_IMPORT))))
+    }
+
+    @Test fun handoffNeverOverridesKeptBothOrReusesAnAlreadyPairedSide() {
+        val pair = DefaultDeduplicationEngine.pairFingerprint(store.fingerprint, payment.fingerprint)
+        assertEquals(DedupDecision.InsertAsNew, decide(store, kept = setOf(pair)))
+        val existingShop = payment.copy(id = "shop", sourceType = SourceType.MEITUAN_ACCESSIBILITY, fingerprint = "old")
+        review(decide(store, sources = listOf(payment, existingShop)))
+        review(decide(store.copy(sourceType = SourceType.ALIPAY_ACCESSIBILITY), sources = listOf(payment, existingShop)))
+    }
+
+    @Test fun closestUnpairedCaptureWinsByObservationTimeEvenIfDatabaseWritesWereDelayed() {
+        val latest = entry.copy(id = "other", occurredAtEpochMs = time - 100_000)
+        val recent = payment.copy(
+            id = "other-source", fingerprint = "newer", entryId = latest.id, rawTimestampEpochMs = time + 41_900,
+        )
+        val rows = listOf(entry, latest)
+        assertEquals(latest.id, attached(decide(store, rows, listOf(payment, recent))))
+        assertEquals(latest.id, attached(decide(store, rows.reversed(), listOf(recent, payment))))
+    }
 
     @Test
     fun firstObservationHasNoPhantomMatch() {

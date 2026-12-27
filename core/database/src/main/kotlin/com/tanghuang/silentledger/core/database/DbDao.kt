@@ -1,12 +1,22 @@
 package com.tanghuang.silentledger.core.database
 
 import androidx.room.*
+import com.tanghuang.silentledger.core.model.CurrencyCode
+import com.tanghuang.silentledger.core.model.EntryType
 import kotlinx.coroutines.flow.Flow
 
 @Dao
 internal interface LedgerDao {
-    @Query("SELECT * FROM entries WHERE deletedAtEpochMs IS NULL ORDER BY occurredAtEpochMs DESC, id")
+    @Query("SELECT * FROM entries WHERE deletedAtEpochMs IS NULL AND type!='IGNORED' ORDER BY occurredAtEpochMs DESC, id")
     fun active(): Flow<List<EntryRow>>
+    @Query("SELECT * FROM entries WHERE deletedAtEpochMs IS NULL AND type='IGNORED' ORDER BY occurredAtEpochMs DESC, id")
+    fun ignored(): Flow<List<EntryRow>>
+    @Query("SELECT * FROM ignore_rules WHERE deletedAtEpochMs IS NULL ORDER BY id")
+    fun watchIgnoreRules(): Flow<List<IgnoreRow>>
+    @Query("SELECT * FROM ignore_rules ORDER BY id") suspend fun ignoreRules(): List<IgnoreRow>
+    @Query("SELECT * FROM ignore_rules WHERE id=:id") suspend fun ignoreRule(id: String): IgnoreRow?
+    @Upsert suspend fun saveIgnoreRule(row: IgnoreRow)
+    @Query("DELETE FROM ignore_rules") suspend fun clearIgnoreRules()
     @Query("SELECT * FROM reviews WHERE status='PENDING' AND deletedAtEpochMs IS NULL ORDER BY updatedAtEpochMs, id")
     fun pending(): Flow<List<ReviewRow>>
     @Query("SELECT * FROM rules WHERE deletedAtEpochMs IS NULL ORDER BY priority DESC, id")
@@ -28,8 +38,9 @@ internal interface LedgerDao {
     suspend fun sourcesFor(id: String): List<SourceRow>
     @Query("SELECT * FROM entries WHERE linkedEntryId=:id AND deletedAtEpochMs IS NULL")
     suspend fun refundsFor(id: String): List<EntryRow>
-    @Query("SELECT * FROM entries WHERE deletedAtEpochMs IS NULL AND occurredAtEpochMs BETWEEN :lo AND :hi")
-    suspend fun nearby(lo: Long, hi: Long): List<EntryRow>
+    @Query("""SELECT * FROM entries WHERE deletedAtEpochMs IS NULL AND occurredAtEpochMs BETWEEN :lo AND :hi
+        AND originalAmountMinor=:amount AND currency=:currency AND type=:type""")
+    suspend fun nearby(lo: Long, hi: Long, amount: Long, currency: CurrencyCode, type: EntryType): List<EntryRow>
     @Query("SELECT * FROM sources WHERE entryId IN (:ids) AND deletedAtEpochMs IS NULL")
     suspend fun sourcesFor(ids: List<String>): List<SourceRow>
     @Query("SELECT * FROM sources WHERE fingerprint=:key OR tradeKey=:trade LIMIT 1")

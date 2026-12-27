@@ -12,7 +12,26 @@ fun SourceType.tradeKey(tradeNo: String?, type: EntryType): String? =
     tradeKey(tradeNo)?.let { if (type == EntryType.REFUND) "refund:" + it else it }
 
 private val importSources = setOf(SourceType.WECHAT_BILL_IMPORT, SourceType.ALIPAY_BILL_IMPORT)
-private val captures = setOf(SourceType.WECHAT_ACCESSIBILITY, SourceType.ALIPAY_ACCESSIBILITY)
+fun SourceType.isWalletCapture(): Boolean =
+    this == SourceType.WECHAT_ACCESSIBILITY || this == SourceType.ALIPAY_ACCESSIBILITY
+
+fun SourceType.isMerchantCapture(): Boolean = this == SourceType.JD_ACCESSIBILITY ||
+    this == SourceType.MEITUAN_ACCESSIBILITY || this == SourceType.DOUYIN_ACCESSIBILITY
+
+/** Pair one shopping receipt with one wallet result. Use observation time, not a later DB write. */
+private fun ParsedTransactionDraft.handoffDelta(sources: List<EntrySource>): Long? {
+    if (type != EntryType.EXPENSE || originalAmountMinor <= 0 || currency != CurrencyCode.CNY) return null
+    val wallet = sourceType.isWalletCapture()
+    if (!wallet && !sourceType.isMerchantCapture()) return null
+    if (sources.any { if (wallet) it.sourceType.isWalletCapture() else it.sourceType.isMerchantCapture() }) return null
+    if (wallet && sources.any { it.sourceType in importSources && it.sourceType.platform() != sourceType.platform() }) return null
+    return sources.asSequence()
+        .filter { if (wallet) it.sourceType.isMerchantCapture() else it.sourceType.isWalletCapture() }
+        .map { it.rawTimestampEpochMs }
+        .filter { it >= 0 }
+        .minOfOrNull { kotlin.math.abs(occurredAtEpochMs - it) }
+        ?.takeIf { it <= 90_000L }
+}
 
 private fun merchantKey(raw: String): String = normalizeName(raw)
     .removePrefix("财付通").removePrefix("微信支付").removePrefix("支付宝")
@@ -32,6 +51,7 @@ class DefaultDeduplicationEngine : DeduplicationEngine {
     private data class Match(
         val id: String, val key: String, val delta: Long,
         val high: Boolean, val complementary: Boolean, val attach: Boolean, val conflictingCard: Boolean,
+        val handoffMs: Long?,
     )
 
     override fun evaluate(
@@ -44,21 +64,22 @@ class DefaultDeduplicationEngine : DeduplicationEngine {
         require(incoming.fingerprint.isNotBlank() && incoming.occurredAtEpochMs >= 0)
         val platform = incoming.sourceType.platform()
         val trade = incoming.sourceType.tradeKey(incoming.externalTradeNo)
+        val refund = (incoming.originalType ?: incoming.type) == EntryType.REFUND
         for (s in existingSources) {
             val sameTrade = trade != null && trade == s.sourceType.tradeKey(s.externalTradeNo) &&
-                existingEntries.none { it.id == s.entryId && (it.type == EntryType.REFUND) != (incoming.type == EntryType.REFUND) }
+                existingEntries.none { it.id == s.entryId && ((it.originalType ?: it.type) == EntryType.REFUND) != refund }
             if (sameTrade || incoming.fingerprint == s.fingerprint) {
                 return DedupDecision.AutoSkipDuplicate(s.entryId, if (sameTrade) "相同平台交易单号" else "相同来源指纹")
             }
         }
+        // Quarantine rows still reserve their exact source identifiers but never enter fuzzy matching.
+        if (incoming.type == EntryType.IGNORED || incoming.originalAmountMinor == 0L) return DedupDecision.InsertAsNew
         val byEntry = existingSources.filter { it.deletedAtEpochMs == null }.groupBy { it.entryId }
         val merchant = merchantKey(incoming.merchant)
         val matches = existingEntries.mapNotNull { e ->
             if (e.deletedAtEpochMs != null || e.type != incoming.type || e.currency != incoming.currency ||
                 e.originalAmountMinor != incoming.originalAmountMinor || e.occurredAtEpochMs < 0
             ) return@mapNotNull null
-            val delta = kotlin.math.abs(incoming.occurredAtEpochMs - e.occurredAtEpochMs)
-            if (delta > 600_000) return@mapNotNull null
             val sources = byEntry[e.id].orEmpty()
             val own = sources.filter { it.sourceType.platform() == platform }
             // Independent, numbered purchases are stronger evidence than time or amount.
@@ -69,11 +90,17 @@ class DefaultDeduplicationEngine : DeduplicationEngine {
             val prior = sources.map { it.fingerprint }.ifEmpty { listOf(e.id) }
             val keys = prior.map { pairFingerprint(it, incoming.fingerprint) }
             if (keys.any { it in keptBothPairFingerprints }) return@mapNotNull null
-            val complementary = when (incoming.sourceType) {
-                in importSources -> own.any { it.sourceType in captures }
-                in captures -> own.any { it.sourceType in importSources }
-                else -> false
+            val handoff = incoming.handoffDelta(sources)
+            val counterparts = when {
+                incoming.sourceType in importSources -> own.filter { it.sourceType.isWalletCapture() }
+                incoming.sourceType.isWalletCapture() -> own.filter { it.sourceType in importSources }
+                else -> emptyList()
             }
+            val complementary = counterparts.isNotEmpty()
+            val delta = handoff ?: counterparts.asSequence().map { it.rawTimestampEpochMs }.filter { it >= 0 }
+                .minOfOrNull { kotlin.math.abs(incoming.occurredAtEpochMs - it) }
+                ?: kotlin.math.abs(incoming.occurredAtEpochMs - e.occurredAtEpochMs)
+            if (delta > 600_000) return@mapNotNull null
             val high = highMatch(merchantKey(e.merchant), merchant) ||
                 own.any { highMatch(merchantKey(it.rawMerchant), merchant) }
             val conflict = own.any { other ->
@@ -83,9 +110,16 @@ class DefaultDeduplicationEngine : DeduplicationEngine {
             }
             val attach = complementary && delta <= 120_000 && high && !conflict &&
                 own.none { it.sourceType == incoming.sourceType }
-            Match(e.id, keys.min(), delta, high, complementary, attach, conflict)
+            Match(e.id, keys.min(), delta, high, complementary, attach, conflict, handoff)
         }
         if (matches.isEmpty()) return DedupDecision.InsertAsNew
+        // A wallet round trip can have unrelated merchant strings ("聚合收款" vs. product name).
+        // For rapid same-price payments, use the nearest still-unpaired capture, once per side.
+        val handoff = matches.filter { it.handoffMs != null }
+            .minWithOrNull(compareBy<Match> { it.delta }.thenByDescending { it.high }.thenBy { it.id })
+        if (handoff != null) return DedupDecision.AutoAttachSource(
+            handoff.id, "钱包与商户 App 支付回跳，金额相同，时间相差 " + (handoff.delta / 1000) + " 秒",
+        )
         val best = matches.minWith(compareByDescending<Match> { it.attach }
             .thenByDescending { it.high }.thenByDescending { it.complementary }.thenBy { it.delta }.thenBy { it.id })
         val ambiguous = matches.count { it.attach } > 1

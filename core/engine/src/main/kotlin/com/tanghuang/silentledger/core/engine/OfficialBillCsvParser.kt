@@ -21,34 +21,72 @@ class CompositeBillCsvParser : OfficialBillParser by BillCsvParser(null)
 private class BillCsvParser(private val expectedSource: SourceType?) : OfficialBillParser {
     override fun parse(rawBytes: ByteArray, fileName: String): BillImportParseResult = try {
         val reader = BillCsvReader(decodeBillCsv(rawBytes))
-        val header = BillHeader(reader.findHeader())
-        if (expectedSource != null && expectedSource != header.source) {
-            throw InvalidBillCsv("账单表头与所选平台不符。")
-        }
-        val parsed = mutableListOf<BillRow>()
-        val warnings = mutableListOf<String>()
-        var skipped = 0
-        fun warn(message: String) {
-            if (warnings.size < 20) warnings.add(message)
-        }
-        while (true) {
+        val rows = StatementRows(reader.findHeader(), expectedSource)
+        while (!rows.reachedFooter) {
             val line = reader.line
-            val values = reader.next() ?: break
-            if (values.all { it.isEmpty() }) continue
-            if (values.first().startsWith("-----") && values.drop(1).all { it.isEmpty() }) break
-            if (parsed.size + skipped >= 50_000) throw InvalidBillCsv("账单超过 5 万行，请分段导出。")
-            try {
-                val row = header.parse(values, line)
-                if (row == null) skipped++ else parsed.add(row)
-            } catch (e: InvalidRow) {
-                skipped++
-                warn("第 $line 行" + e.reason + "，已跳过。")
+            val values = try {
+                reader.next() ?: break
+            } catch (e: InvalidBillCsv) {
+                if (!e.truncatedRecord) throw e
+                rows.skip(e.diagnostic)
+                break
             }
+            rows.add(line, values)
         }
-        BillImportParseResult(relateRefunds(parsed, ::warn), skipped, warnings)
+        rows.finish()
     } catch (e: InvalidBillCsv) {
         BillImportParseResult(emptyList(), 0, listOf(e.diagnostic))
     }
+}
+
+/** Both CSV and XLSX feed trimmed cells into this same mapper, including refund reconciliation. */
+internal class StatementRows(header: List<String>, expectedSource: SourceType? = null) {
+    private val columns = BillHeader(header)
+    private val parsed = mutableListOf<BillRow>()
+    private val warnings = mutableListOf<String>()
+    private var skipped = 0
+    var reachedFooter = false
+        private set
+
+    init {
+        if (expectedSource != null && expectedSource != columns.source) {
+            throw InvalidBillCsv("账单表头与所选平台不符。")
+        }
+    }
+
+    private fun warn(message: String) {
+        if (warnings.size < 20) warnings.add(message)
+    }
+
+    private fun checkLimit() {
+        if (parsed.size + skipped >= 50_000) throw InvalidBillCsv("账单超过 5 万行，请分段导出。")
+    }
+
+    /** Only pass fixed, non-sensitive diagnostics. Never attach file names or cell values. */
+    fun skip(diagnostic: String) {
+        if (reachedFooter) return
+        checkLimit()
+        skipped++
+        warn(diagnostic)
+    }
+
+    fun add(line: Int, values: List<String>) {
+        if (reachedFooter || values.all { it.isEmpty() }) return
+        if (values.first().startsWith("-----") && values.drop(1).all { it.isEmpty() }) {
+            reachedFooter = true
+            return
+        }
+        checkLimit()
+        try {
+            val row = columns.parse(values, line)
+            if (row == null) skipped++ else parsed.add(row)
+        } catch (e: InvalidRow) {
+            skip("第 $line 行" + e.reason + "，已跳过。")
+        }
+    }
+
+    fun finish(): BillImportParseResult =
+        BillImportParseResult(relateRefunds(parsed, ::warn), skipped, warnings.toList())
 }
 
 private class InvalidRow(val reason: String) : Exception()
@@ -72,7 +110,7 @@ private class BillHeader(fields: List<String>) {
         column("交易订单号", "交易号", "支付宝交易号", "交易分类", "收/付款方式") >= 0 -> SourceType.ALIPAY_BILL_IMPORT
         column("当前状态", "微信支付单号", "商户单号") >= 0 -> SourceType.WECHAT_BILL_IMPORT
         column("交易状态", "商家订单号") >= 0 -> SourceType.ALIPAY_BILL_IMPORT
-        else -> throw InvalidBillCsv("无法识别账单平台，请使用官方 CSV。")
+        else -> throw InvalidBillCsv("无法识别账单平台，请使用官方账单。")
     }
     private val time = column("交易时间", "交易创建时间", "创建时间")
     private val paid = column("付款时间", "支付时间")
@@ -107,7 +145,6 @@ private class BillHeader(fields: List<String>) {
         val category = get(kind)
         val type = classify(get(flow), category, state, get(item)) ?: return null
         val cents = parseCny(get(amount))
-        if (cents == 0L) return null
         val timestamp = parseTime(optional(paid) ?: get(time))
         val merchant = optional(peer) ?: optional(item) ?: optional(kind) ?: throw InvalidRow("缺少交易对方")
         val channel = optional(method)
@@ -136,8 +173,13 @@ private class BillHeader(fields: List<String>) {
                 channel.orEmpty(), merchantNo.orEmpty(), external.orEmpty(), originalNo.orEmpty(), get(item),
             )
         }
+        // A prepaid receipt retains its original direction and trade identity. The repository
+        // may restore it later without assigning a different fingerprint on the next import.
+        val zero = cents == 0L
         val draft = ParsedTransactionDraft(
-            type = type,
+            type = if (zero) EntryType.IGNORED else type,
+            originalType = if (zero) type else null,
+            ignoreReason = if (zero) "零元预付/小票记录" else null,
             originalAmountMinor = cents,
             currency = CurrencyCode.CNY,
             explicitCnyFen = cents,
@@ -152,7 +194,7 @@ private class BillHeader(fields: List<String>) {
             rawSnippet = redactedSnippet("$category $state $merchant"),
             note = optional(remark)?.let(::redactedSnippet).orEmpty(),
         )
-        val hint = type == EntryType.EXPENSE &&
+        val hint = draft.type == EntryType.EXPENSE &&
             (isRefundState(state) || optional(refunded)?.any { it in '1'..'9' } == true)
         return BillRow(line, draft, hint)
     }

@@ -31,7 +31,9 @@ class LedgerAnalyticsEngine {
         val zone = ZoneOffset.ofTotalSeconds(Math.multiplyExact(timezoneOffsetMinutes, 60))
         val start = period.atDay(1).atStartOfDay().toInstant(zone).toEpochMilli()
         val end = period.plusMonths(1).atDay(1).atStartOfDay().toInstant(zone).toEpochMilli()
-        val active = entries.filter { it.deletedAtEpochMs == null }
+        val active = entries.filter {
+            it.deletedAtEpochMs == null && it.type != EntryType.IGNORED && it.originalAmountMinor > 0
+        }
         val inMonth = active.filter { it.occurredAtEpochMs in start until end }
         val expenses = inMonth.filter { it.type == EntryType.EXPENSE }
         val refunds = active.filter { it.type == EntryType.REFUND && it.linkedEntryId != null }

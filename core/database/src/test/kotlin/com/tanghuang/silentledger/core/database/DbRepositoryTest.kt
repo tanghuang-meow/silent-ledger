@@ -171,7 +171,7 @@ class DbRepositoryTest {
     @Test fun invalidRestoreLeavesLedgerUnchanged() = exercise {
         ingestDraft(capture)
         val baseline = exportBackupJson()
-        listOf("{", "{}", baseline.dropLast(1), baseline.replace("\"version\":1", "\"version\":7"),
+        listOf("{", "{}", baseline.dropLast(1), baseline.replace("\"version\":2", "\"version\":7"),
             baseline.replace("\"entryId\":\"", "\"entryId\":\"missing-"),
             baseline.replace("\"amountCnyFen\":2400", "\"amountCnyFen\":0"),
         ).forEach {
