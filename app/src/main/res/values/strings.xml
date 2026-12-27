@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">静记 SilentLedger</string>
+    <string name="accessibility_service_label">静记 · 微信/支付宝静默记账</string>
+    <string name="accessibility_service_description">仅监听微信与支付宝的支付成功页面，在纯本地静默记录消费金额与商户，不读取聊天记录、不联网、不弹窗。</string>
+</resources>
