@@ -275,4 +275,110 @@ class DbRepositoryTest {
         val entry = observeActiveEntries().first().single()
         assertEquals(2, observeSourcesForEntry(entry.id).first().size)
     }
+
+    private suspend fun RoomLedgerRepository.expectAtomicFailure(action: suspend () -> Unit) {
+        val original = exportBackupJson()
+        assertTrue(runCatching { action() }.isFailure)
+        assertEquals(original, exportBackupJson())
+    }
+
+    @Test fun removingDeletionMarkerCannotResurrectATombstone() = exercise {
+        val id = (ingestDraft(bill) as IngestOutcome.Inserted).entryId
+        softDeleteEntry(id)
+        val json = exportBackupJson()
+        val broken = json.replaceFirst(Regex(""","deletedAtEpochMs":[0-9]+"""), "")
+        assertNotEquals(json, broken)
+        expectAtomicFailure { importBackupJson(broken) }
+        assertTrue(ingestDraft(bill.copy(fingerprint = "other-export")) is IngestOutcome.Skipped)
+    }
+
+    @Test fun corruptedForeignAmountAndQuoteNeverReplaceLedger() = exercise {
+        ingestDraft(capture.copy(currency = CurrencyCode.USD, sourceType = SourceType.BANK_SMS_OVERSEAS))
+        val json = exportBackupJson()
+        for (broken in listOf(
+            json.replace("\"amountCnyFen\":17040", "\"amountCnyFen\":1"),
+            json.replace("\"fxRateToCnyMicros\":7100000", "\"fxRateToCnyMicros\":7200000"),
+        )) {
+            assertNotEquals(json, broken)
+            expectAtomicFailure { importBackupJson(broken) }
+        }
+    }
+
+    @Test fun pendingForeignSettlementIsValidatedBeforeReplacement() = exercise {
+        val fxDraft = capture.copy(currency = CurrencyCode.USD, sourceType = SourceType.BANK_SMS_OVERSEAS,
+            explicitCnyFen = 17777)
+        ingestDraft(fxDraft)
+        ingestDraft(fxDraft.copy(fingerprint = "newer"))
+        val json = exportBackupJson()
+        val broken = json.replace("\"pendingFx\":{\"amountCnyFen\":17777", "\"pendingFx\":{\"amountCnyFen\":1")
+        assertNotEquals(json, broken)
+        expectAtomicFailure { importBackupJson(broken) }
+        assertEquals(1, importBackupJson(json))
+    }
+
+    @Test fun impossibleRefundChronologyCannotBeRestored() = exercise {
+        ingestDrafts(listOf(bill, refund))
+        val json = exportBackupJson()
+        val broken = json.replace("\"occurredAtEpochMs\":${refund.occurredAtEpochMs}", "\"occurredAtEpochMs\":1")
+        assertNotEquals(json, broken)
+        expectAtomicFailure { importBackupJson(broken) }
+    }
+
+    @Test fun overflowDoesNotPoisonTheNextDashboardEmission() = exercise {
+        ingestDraft(bill)
+        val huge = capture.copy(originalAmountMinor = Long.MAX_VALUE, fingerprint = "huge")
+        expectAtomicFailure { ingestDraft(huge) }
+        expectAtomicFailure { ingestDrafts(listOf(refund, huge)) }
+        expectAtomicFailure { saveFixedExpense(FixedExpenseItem("x", "房租", Long.MAX_VALUE, 1, "home")) }
+        val nextYear = huge.copy(occurredAtEpochMs = Instant.parse("2026-09-01T00:00:00Z").toEpochMilli())
+        assertTrue(ingestDraft(nextYear) is IngestOutcome.Inserted)
+        val old = exportBackupJson()
+        val broken = old.replace("\"occurredAtEpochMs\":${nextYear.occurredAtEpochMs}",
+            "\"occurredAtEpochMs\":${bill.occurredAtEpochMs}")
+        assertNotEquals(old, broken)
+        expectAtomicFailure { importBackupJson(broken) }
+    }
+
+    @Test fun incomeAndRefundShareOneCheckedCashInflowLimit() = exercise {
+        ingestDraft(capture.copy(type = EntryType.INCOME, originalAmountMinor = Long.MAX_VALUE))
+        expectAtomicFailure { ingestDraft(refund) }
+    }
+
+    @Test fun overflowWhenReleasingAnIgnoredRowRollsBack() = exercise {
+        ingestDraft(bill)
+        val hidden = capture.copy(type = EntryType.IGNORED, originalType = EntryType.EXPENSE,
+            originalAmountMinor = Long.MAX_VALUE)
+        val id = (ingestDraft(hidden) as IngestOutcome.Inserted).entryId
+        expectAtomicFailure { restoreIgnoredEntry(id) }
+    }
+
+    @Test fun backupCanRestoreNonReversibleExplicitFxAndPendingDraft() = exercise {
+        val foreign = capture.copy(currency = CurrencyCode.KRW, originalAmountMinor = 1_000_000,
+            sourceType = SourceType.BANK_SMS_OVERSEAS, explicitCnyFen = 533_329)
+        ingestDraft(foreign)
+        val pending = ingestDraft(foreign.copy(fingerprint = "second")) as IngestOutcome.QueuedDuplicate
+        val snapshot = exportBackupJson()
+        assertEquals(1, importBackupJson(snapshot))
+        keepBothDuplicate(pending.candidateId)
+        assertEquals(listOf(533_329L, 533_329L), observeActiveEntries().first().map { it.amountCnyFen })
+    }
+
+    @Test fun backupCannotSilentlyEnableRuleOrDiscardTradeIdentity() = exercise {
+        ingestDraft(bill)
+        saveIgnoreRule(IgnoreRule("mute", "测试", enabled = false))
+        val json = exportBackupJson()
+        for (field in listOf("\"enabled\":false,", "\"externalTradeNo\":\"order\",", "\"linkedEntryId\":null,")) {
+            val damaged = json.replace(field, "")
+            assertNotEquals(json, damaged)
+            expectAtomicFailure { importBackupJson(damaged) }
+        }
+    }
+
+    @Test fun keepBothRejectsAggregateOverflowWithoutDismissingTheReview() = exercise {
+        val huge = capture.copy(originalAmountMinor = Long.MAX_VALUE)
+        ingestDraft(huge)
+        val pending = ingestDraft(huge.copy(fingerprint = "other")) as IngestOutcome.QueuedDuplicate
+        expectAtomicFailure { keepBothDuplicate(pending.candidateId) }
+        assertEquals(pending.candidateId, observePendingDuplicates().first().single().id)
+    }
 }

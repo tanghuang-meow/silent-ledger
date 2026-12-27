@@ -6,6 +6,7 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.tanghuang.silentledger.core.engine.tradeKey
 import com.tanghuang.silentledger.core.model.*
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -67,7 +68,7 @@ internal data class BudgetRow(
     val amountCnyFen: Long,
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
-    val deletedAtEpochMs: Long? = null,
+    @Required val deletedAtEpochMs: Long? = null,
 )
 
 @Serializable

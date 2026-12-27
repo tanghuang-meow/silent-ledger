@@ -1,6 +1,8 @@
 package com.tanghuang.silentledger.core.engine
 
 import com.tanghuang.silentledger.core.model.*
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
@@ -31,18 +33,23 @@ class LedgerAnalyticsEngine {
         val zone = ZoneOffset.ofTotalSeconds(Math.multiplyExact(timezoneOffsetMinutes, 60))
         val start = period.atDay(1).atStartOfDay().toInstant(zone).toEpochMilli()
         val end = period.plusMonths(1).atDay(1).atStartOfDay().toInstant(zone).toEpochMilli()
-        val active = entries.filter {
-            it.deletedAtEpochMs == null && it.type != EntryType.IGNORED && it.originalAmountMinor > 0
+        val inMonth = ArrayList<LedgerEntry>()
+        val validPurchaseIds = HashSet<String>()
+        val refunds = HashMap<String, MutableList<LedgerEntry>>()
+        for (entry in entries) {
+            if (entry.deletedAtEpochMs != null || entry.originalAmountMinor <= 0) continue
+            when (entry.type) {
+                EntryType.EXPENSE -> validPurchaseIds.add(entry.id)
+                EntryType.REFUND -> entry.linkedEntryId?.let { refunds.getOrPut(it) { ArrayList() }.add(entry) }
+                EntryType.INCOME -> Unit
+                EntryType.TRANSFER, EntryType.IGNORED -> continue
+            }
+            if (entry.occurredAtEpochMs in start until end) inMonth.add(entry)
         }
-        val inMonth = active.filter { it.occurredAtEpochMs in start until end }
         val expenses = inMonth.filter { it.type == EntryType.EXPENSE }
-        val refunds = active.filter { it.type == EntryType.REFUND && it.linkedEntryId != null }
-            .groupBy { it.linkedEntryId }
         val gross = expenses.total { it.amountCnyFen }
         val netById = expenses.associate { e ->
-            val returned = refunds[e.id].orEmpty().total { it.amountCnyFen }
-            // A foreign-currency refund can settle at a different rate. Never make a purchase negative.
-            e.id to (e.amountCnyFen - returned.coerceAtMost(e.amountCnyFen))
+            e.id to (e.amountCnyFen - appliedRefund(e, refunds[e.id].orEmpty()))
         }
         fun net(entry: LedgerEntry) = netById.getValue(entry.id)
         val netTotal = expenses.total(::net)
@@ -68,7 +75,6 @@ class LedgerAnalyticsEngine {
         val asOf = today ?: LocalDate.now(zone)
         val elapsed = asOf.dayOfMonth.coerceIn(1, period.lengthOfMonth())
         val current = YearMonth.from(asOf)
-        val validPurchaseIds = active.filter { it.type == EntryType.EXPENSE }.mapTo(hashSetOf()) { it.id }
         val daysLeft = when {
             period < current -> 0
             period > current -> period.lengthOfMonth()
@@ -95,21 +101,63 @@ class LedgerAnalyticsEngine {
         )
     }
 
-    /** One debit releases at most one reservation. Named items take precedence over generic ones. */
+    /** Reverse the original cost, not the refund day's FX quote. Round just once per purchase. */
+    private fun appliedRefund(purchase: LedgerEntry, refunds: List<LedgerEntry>): Long {
+        var remaining = purchase.originalAmountMinor
+        for (refund in refunds) {
+            if (refund.currency != purchase.currency) continue
+            if (refund.originalAmountMinor >= remaining) return purchase.amountCnyFen
+            remaining -= refund.originalAmountMinor
+        }
+        val returned = purchase.originalAmountMinor - remaining
+        if (returned == 0L || purchase.currency == CurrencyCode.CNY) return returned
+        return BigDecimal.valueOf(purchase.amountCnyFen).multiply(BigDecimal.valueOf(returned))
+            .divide(BigDecimal.valueOf(purchase.originalAmountMinor), 0, RoundingMode.HALF_UP).longValueExact()
+    }
+
+    /** Maximum one-to-one matching. A more specific reservation can move to another
+     * eligible payment but can never lose coverage to a later generic reservation. */
     private fun unpaidItems(fixed: List<FixedExpenseItem>, paid: List<LedgerEntry>): List<FixedExpenseItem> {
-        val available = paid.sortedWith(compareBy<LedgerEntry> { it.occurredAtEpochMs }.thenBy { it.id }).toMutableList()
+        if (fixed.isEmpty()) return emptyList()
+        val byAmount = paid.groupBy { it.amountCnyFen }
+        val owner = HashMap<String, FixedExpenseItem>()
+        val assigned = HashMap<String, LedgerEntry>()
+
+        fun cover(first: FixedExpenseItem): Boolean {
+            val payments = byAmount[first.amountCnyFen] ?: return false
+            val queue = ArrayDeque<FixedExpenseItem>()
+            val via = HashMap<String, FixedExpenseItem>()
+            queue.addLast(first)
+            while (queue.isNotEmpty()) {
+                val item = queue.removeFirst()
+                val key = item.matchMerchantKeyword.orEmpty().trim()
+                for (payment in payments) {
+                    if (payment.id in via) continue
+                    val matches = if (key.isEmpty()) payment.categoryId == item.categoryId
+                        else payment.merchant.contains(key, ignoreCase = true)
+                    if (!matches) continue
+                    via[payment.id] = item
+                    val prior = owner[payment.id]
+                    if (prior != null) {
+                        queue.addLast(prior)
+                        continue
+                    }
+                    // An unused payment completes a path. Only now change the assignments.
+                    var free = payment
+                    while (true) {
+                        val next = via.getValue(free.id)
+                        owner[free.id] = next
+                        free = assigned.put(next.id, free) ?: return true
+                    }
+                }
+            }
+            return false
+        }
+
         return fixed.filter { it.enabled && it.deletedAtEpochMs == null }
             .sortedWith(compareByDescending<FixedExpenseItem> { it.matchMerchantKeyword.orEmpty().trim().length }
                 .thenBy { it.dueDayOfMonth }.thenBy { it.id })
-            .filter { item ->
-                val key = item.matchMerchantKeyword?.trim().orEmpty()
-                val index = available.indexOfFirst {
-                    it.amountCnyFen == item.amountCnyFen &&
-                        if (key.isNotEmpty()) it.merchant.contains(key, ignoreCase = true)
-                        else it.categoryId == item.categoryId
-                }
-                if (index >= 0) available.removeAt(index)
-                index < 0
-            }.sortedWith(compareBy<FixedExpenseItem> { it.dueDayOfMonth }.thenBy { it.id })
+            .filterNot(::cover)
+            .sortedWith(compareBy<FixedExpenseItem> { it.dueDayOfMonth }.thenBy { it.id })
     }
 }

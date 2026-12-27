@@ -13,6 +13,17 @@ internal fun FixedExpenseItem.validate() {
     require(dueDayOfMonth in 1..31 && amountCnyFen > 0)
 }
 
+private fun verifyQuote(amount: Long, currency: CurrencyCode, quote: FxConversionResult) {
+    require(quote.rateToCnyMicros > 0 && quote.rateSource.isNotBlank() && quote.amountCnyFen >= 0)
+    val expected = if (currency != CurrencyCode.CNY && amount > 0 && quote.rateSource == "explicit-cny") {
+        // The bank's settlement is authoritative; its rounded micros may not convert back exactly.
+        FxConverter.fromSettlement(Money(amount, currency), quote.amountCnyFen)
+    } else FxConverter.toCnyFen(Money(amount, currency), quote.rateToCnyMicros, quote.rateSource)
+    require(quote.amountCnyFen == expected.amountCnyFen && quote.rateToCnyMicros == expected.rateToCnyMicros) {
+        "备份中的折算金额与汇率不一致"
+    }
+}
+
 private const val FORMAT_VERSION = 2
 private val codec = Json { encodeDefaults = true }
 
@@ -91,13 +102,13 @@ internal data class LedgerBackup(
                 require(version >= 2 && e.originalType != null && !e.ignoreReason.isNullOrBlank())
             } else require(e.ignoreReason == null)
             require(e.fxRateSource.isNotBlank() && e.reimbursableCnyFen >= 0)
-            if (e.currency == CurrencyCode.CNY) {
-                require(e.amountCnyFen == e.originalAmountMinor && e.fxRateToCnyMicros == 1_000_000L)
-            }
+            verifyQuote(e.originalAmountMinor, e.currency,
+                FxConversionResult(e.amountCnyFen, e.fxRateToCnyMicros, e.fxRateSource))
             require(e.deletedAtEpochMs != null || e.id in seenSources) { "账单没有有效来源" }
             if (e.linkedEntryId != null) {
                 val purchase = requireNotNull(byId[e.linkedEntryId])
                 require(e.type == EntryType.REFUND && purchase.type == EntryType.EXPENSE && e.currency == purchase.currency)
+                require(purchase.occurredAtEpochMs <= e.occurredAtEpochMs + 120_000L) { "退款时间早于原消费" }
                 if (e.deletedAtEpochMs == null) {
                     require(purchase.deletedAtEpochMs == null)
                     val unrefunded = remaining[purchase.id] ?: purchase.originalAmountMinor
@@ -118,10 +129,8 @@ internal data class LedgerBackup(
                 require(review.pairFingerprint !in kept && e.deletedAtEpochMs == null && keys.add(d.fingerprint))
                 ReviewRow(review).tradeKey?.let { require(trades.add(it)) }
                 val quote = requireNotNull(review.pendingFx)
-                require(quote.rateToCnyMicros > 0 && quote.rateSource.isNotBlank() && quote.amountCnyFen >= 0)
-                if (d.currency == CurrencyCode.CNY) {
-                    require(quote.amountCnyFen == d.originalAmountMinor && quote.rateToCnyMicros == 1_000_000L)
-                }
+                verifyQuote(d.originalAmountMinor, d.currency, quote)
+                if (d.explicitCnyFen != null) require(d.explicitCnyFen == quote.amountCnyFen)
             }
         }
         val engine = DefaultCategoryRuleEngine()
@@ -149,6 +158,7 @@ internal data class LedgerBackup(
         budgets.forEach { dao.saveBudget(it) }
         keptBoth.forEach { dao.remember(it) }
         ignoreRules.orEmpty().forEach { dao.saveIgnoreRule(IgnoreRow(it)) }
+        dao.checkDashboardRange()
         return entries.count { it.deletedAtEpochMs == null && it.type != EntryType.IGNORED }
     }
 }

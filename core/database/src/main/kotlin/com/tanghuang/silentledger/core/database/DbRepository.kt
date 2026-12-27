@@ -56,7 +56,10 @@ class RoomLedgerRepository(
         require(targetType != EntryType.IGNORED)
         db.withTransaction {
             val entry = requireNotNull(dao.entry(entryId)).entry
-            if (entry.type == EntryType.IGNORED) pipeline(clock()).restore(entry, targetType)
+            if (entry.type == EntryType.IGNORED) {
+                pipeline(clock()).restore(entry, targetType)
+                dao.checkDashboardRange(entry.occurredAtEpochMs, entry.occurredAtEpochMs)
+            }
         }
     }
     override fun observePendingDuplicates() = dao.pending().map { it.map(ReviewRow::review) }
@@ -71,10 +74,22 @@ class RoomLedgerRepository(
     )
 
     override suspend fun ingestDraft(draft: ParsedTransactionDraft): IngestOutcome =
-        db.withTransaction { pipeline(clock()).ingest(draft) }
+        db.withTransaction {
+            val result = pipeline(clock()).ingest(draft)
+            if (result is IngestOutcome.Inserted && !result.ignored) {
+                dao.checkDashboardRange(draft.occurredAtEpochMs, draft.occurredAtEpochMs)
+            }
+            result
+        }
 
     override suspend fun ingestDrafts(drafts: List<ParsedTransactionDraft>): List<IngestOutcome> =
-        db.withTransaction { pipeline(clock()).ingestAll(drafts) }
+        db.withTransaction {
+            val results = pipeline(clock()).ingestAll(drafts)
+            if (results.any { it is IngestOutcome.Inserted && !it.ignored }) {
+                dao.checkDashboardRange(drafts.minOf { it.occurredAtEpochMs }, drafts.maxOf { it.occurredAtEpochMs })
+            }
+            results
+        }
 
     override suspend fun mergeDuplicate(candidateId: String) = resolve(candidateId, ReviewStatus.MERGED)
     override suspend fun keepBothDuplicate(candidateId: String) = resolve(candidateId, ReviewStatus.KEPT_BOTH)
@@ -88,6 +103,7 @@ class RoomLedgerRepository(
             when (status) {
                 ReviewStatus.KEPT_BOTH -> {
                     pipeline(now).insert(draft, item.pendingFx ?: draft.resolveFx(rates))
+                    dao.checkDashboardRange(draft.occurredAtEpochMs, draft.occurredAtEpochMs)
                     dao.remember(KeptPairRow(item.pairFingerprint, now))
                 }
                 ReviewStatus.MERGED -> pipeline(now).attach(item.existingEntryId, draft)
@@ -191,6 +207,7 @@ class RoomLedgerRepository(
                 createdAtEpochMs = dao.fixed(item.id)?.item?.createdAtEpochMs ?: now,
                 updatedAtEpochMs = now, deletedAtEpochMs = null,
             )))
+            dao.checkDashboardRange()
         }
     }
 

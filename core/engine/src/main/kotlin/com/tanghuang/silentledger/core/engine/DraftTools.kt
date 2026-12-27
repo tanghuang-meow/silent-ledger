@@ -1,8 +1,6 @@
 package com.tanghuang.silentledger.core.engine
 
 import com.tanghuang.silentledger.core.model.*
-import java.math.BigDecimal
-import java.math.RoundingMode
 import java.security.MessageDigest
 import java.text.Normalizer
 
@@ -42,19 +40,8 @@ object BuiltinFxRateProvider : FxRateProvider {
 fun ParsedTransactionDraft.resolveFx(provider: FxRateProvider = BuiltinFxRateProvider): FxConversionResult {
     require(originalAmountMinor > 0)
     val money = Money(originalAmountMinor, currency)
-    if (currency == CurrencyCode.CNY) {
-        require(explicitCnyFen == null || explicitCnyFen == originalAmountMinor)
-        return FxConverter.toCnyFen(money)
-    }
-    val settlement = explicitCnyFen
-    if (settlement != null) {
-        require(settlement > 0)
-        val micros = BigDecimal.valueOf(settlement, 2).movePointRight(6)
-            .divide(BigDecimal.valueOf(originalAmountMinor, currency.minorUnitDigits), 0, RoundingMode.HALF_UP)
-            .longValueExact()
-        require(micros > 0)
-        return FxConversionResult(settlement, micros, "explicit-cny")
-    }
+    explicitCnyFen?.let { return FxConverter.fromSettlement(money, it) }
+    if (currency == CurrencyCode.CNY) return FxConverter.toCnyFen(money)
     return FxConverter.toCnyFen(money, provider.rateToCnyMicros(currency), provider.rateSourceName())
 }
 

@@ -4,6 +4,11 @@ import androidx.room.*
 import com.tanghuang.silentledger.core.model.CurrencyCode
 import com.tanghuang.silentledger.core.model.EntryType
 import kotlinx.coroutines.flow.Flow
+import java.time.Instant
+import java.time.YearMonth
+import java.time.ZoneOffset
+
+internal data class MonthlyAmounts(val spent: Long, val received: Long)
 
 @Dao
 internal interface LedgerDao {
@@ -69,6 +74,14 @@ internal interface LedgerDao {
     @Query("SELECT pairFingerprint FROM kept_pairs WHERE pairFingerprint IN (:pairs)")
     suspend fun kept(pairs: List<String>): List<String>
 
+    // Integer SUM rejects overflow. Never use SQLite total() (double) for money.
+    @Query("""SELECT SUM(CASE WHEN type='EXPENSE' THEN amountCnyFen ELSE 0 END) AS spent,
+        SUM(CASE WHEN type IN ('INCOME','REFUND') THEN amountCnyFen ELSE 0 END) AS received
+        FROM entries WHERE deletedAtEpochMs IS NULL AND occurredAtEpochMs BETWEEN :start AND :end
+        AND type IN ('EXPENSE','INCOME','REFUND')
+        GROUP BY strftime('%Y-%m', occurredAtEpochMs/1000, 'unixepoch', '+8 hours')""")
+    suspend fun dashboardAmounts(start: Long, end: Long): List<MonthlyAmounts>
+
     @Insert suspend fun insertEntry(row: EntryRow)
     @Update suspend fun updateEntry(row: EntryRow)
     @Query("""UPDATE entries SET categoryId=:category, needsCategoryReview=0, updatedAtEpochMs=:now
@@ -89,4 +102,26 @@ internal interface LedgerDao {
     @Query("DELETE FROM fixed_items") suspend fun clearFixed()
     @Query("DELETE FROM budgets") suspend fun clearBudgets()
     @Query("DELETE FROM kept_pairs") suspend fun clearPairs()
+}
+
+/** Check in the same transaction, before Room emits data to the UTC+8 dashboard.
+ * Reserve headroom for every enabled item, even if a later refund makes it unpaid. */
+internal suspend fun LedgerDao.checkDashboardRange(first: Long = 0, last: Long = 253402300799999L) {
+    val zone = ZoneOffset.ofHours(8)
+    fun month(ms: Long) = YearMonth.from(Instant.ofEpochMilli(ms).atOffset(zone))
+    val start = month(first).atDay(1).atStartOfDay().toInstant(zone).toEpochMilli()
+    val end = month(last).plusMonths(1).atDay(1).atStartOfDay().toInstant(zone).toEpochMilli() - 1
+    var available = Long.MAX_VALUE
+    for ((item) in fixed()) {
+        if (!item.enabled || item.deletedAtEpochMs != null) continue
+        require(item.amountCnyFen <= available) { "固定开销合计超出金额范围" }
+        available -= item.amountCnyFen
+    }
+    val totals = try {
+        dashboardAmounts(start, end)
+    } catch (e: android.database.sqlite.SQLiteException) {
+        if (!e.message.orEmpty().contains("overflow", ignoreCase = true)) throw e
+        throw IllegalArgumentException("月度合计超出金额范围", e)
+    }
+    require(totals.all { it.spent in 0..available && it.received >= 0 }) { "月度合计与预留超出金额范围" }
 }
