@@ -122,7 +122,7 @@ class RoomLedgerRepository(
                 categoryId = categoryId, needsCategoryReview = false, updatedAtEpochMs = now,
             )
             dao.updateEntry(EntryRow(updated))
-            if (updated.type == EntryType.EXPENSE) dao.categorizeRefunds(entryId, categoryId, now)
+            if (updated.type == EntryType.EXPENSE) dao.categorizeRefunds(listOf(entryId), categoryId, now)
             if (createRulePattern != null) {
                 dao.saveRule(RuleRow(categories.fromEntry(updated, createRulePattern, now)))
             }
@@ -171,32 +171,39 @@ class RoomLedgerRepository(
         }
     }
 
-    override suspend fun previewRule(rule: CategoryRule) = matchHistory(rule, write = false)
-    override suspend fun applyRuleToHistory(rule: CategoryRule) = matchHistory(rule, write = true)
+    override suspend fun previewRule(rule: CategoryRule) = withContext(Dispatchers.Default) {
+        matchingEntries(rule).size
+    }
 
-    /** Count a multi-source entry just once; match source and channel from the same observation. */
-    private suspend fun matchHistory(rule: CategoryRule, write: Boolean) = db.withTransaction {
-        categories.validate(rule)
+    override suspend fun applyRuleToHistory(rule: CategoryRule) = db.withTransaction {
+        val matches = matchingEntries(rule)
         val now = clock()
-        val observations = dao.sources().map { it.source }.filter { it.deletedAtEpochMs == null }.groupBy { it.entryId }
-        val matches = dao.entries().map { it.entry }.filter { entry ->
-            entry.deletedAtEpochMs == null && entry.type !in setOf(EntryType.IGNORED, EntryType.REFUND) &&
-                observations[entry.id].orEmpty().any { s ->
-                    val draft = ParsedTransactionDraft(
-                        entry.type, entry.originalAmountMinor, entry.currency, entry.amountCnyFen,
-                        s.rawMerchant, s.paymentChannel, s.rawTimestampEpochMs, s.sourceType, fingerprint = s.fingerprint,
-                    )
-                    categories.matches(rule, draft)
-                }
-        }
-        if (write) matches.forEach { e ->
-            dao.updateEntry(EntryRow(e.copy(
-                categoryId = rule.targetCategoryId, needsCategoryReview = false, updatedAtEpochMs = now,
-                note = e.note.ifBlank { rule.targetNote.orEmpty() },
-            )))
-            if (e.type == EntryType.EXPENSE) dao.categorizeRefunds(e.id, rule.targetCategoryId, now)
+        for ((note, items) in matches.entries.groupBy { it.value }) {
+            items.chunked(500).forEach { batch ->
+                val ids = batch.map { it.key }
+                dao.applyCategory(ids, rule.targetCategoryId, note, now)
+                dao.categorizeRefunds(ids, rule.targetCategoryId, now)
+            }
         }
         matches.size
+    }
+
+    /** One consistent projection, even for read-only previews outside the writer transaction.
+     * Rule filters must match the same observation. Null means leave the existing note intact. */
+    private suspend fun matchingEntries(rule: CategoryRule): Map<String, String?> {
+        categories.validate(rule)
+        val matches = HashMap<String, String?>()
+        for (s in dao.ruleObservations()) {
+            if (s.entryId in matches) continue
+            val draft = ParsedTransactionDraft(
+                s.type, s.originalAmountMinor, s.currency, s.amountCnyFen,
+                s.rawMerchant, s.paymentChannel, s.rawTimestampEpochMs, s.sourceType, fingerprint = s.fingerprint,
+            )
+            if (categories.matches(rule, draft)) {
+                matches[s.entryId] = if (s.note.isBlank()) rule.targetNote else null
+            }
+        }
+        return matches
     }
 
     override suspend fun saveFixedExpense(item: FixedExpenseItem) {

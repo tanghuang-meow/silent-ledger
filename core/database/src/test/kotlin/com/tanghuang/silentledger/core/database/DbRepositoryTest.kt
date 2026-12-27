@@ -381,4 +381,42 @@ class DbRepositoryTest {
         expectAtomicFailure { keepBothDuplicate(pending.candidateId) }
         assertEquals(pending.candidateId, observePendingDuplicates().first().single().id)
     }
+
+    @Test fun pagedIdentityChecksIncludeTombstonesWaitingReviewsAndWithinBatchDuplicates() = exercise {
+        val removed = (ingestDraft(bill) as IngestOutcome.Inserted).entryId
+        softDeleteEntry(removed)
+        ingestDraft(capture.copy(fingerprint = "another"))
+        val waiting = ambiguous.copy(externalTradeNo = "pending", fingerprint = "pending")
+        assertTrue(ingestDraft(waiting) is IngestOutcome.QueuedDuplicate)
+        val rows = List(1001) { i ->
+            bill.copy(fingerprint = "new-$i", externalTradeNo = "order-$i",
+                occurredAtEpochMs = bill.occurredAtEpochMs + 1_000_000L * (i + 1),
+                note = if (i % 2 == 0) "原备注" else "")
+        }
+        val incoming = rows + listOf(bill.copy(fingerprint = "removed"), waiting.copy(fingerprint = "reexport"),
+            rows[0], rows[450].copy(fingerprint = "changed"), rows[900].copy(externalTradeNo = null))
+        val outcomes = ingestDrafts(incoming)
+        assertTrue(outcomes.take(rows.size).all { it is IngestOutcome.Inserted })
+        assertTrue(outcomes.drop(rows.size).all { it is IngestOutcome.Skipped })
+        assertTrue(ingestDrafts(incoming.reversed()).all { it is IngestOutcome.Skipped })
+        val rule = CategoryRule("r", "面馆", "面馆", sourceFilter = SourceType.WECHAT_BILL_IMPORT,
+            targetCategoryId = "daily", targetNote = "规则备注")
+        assertEquals(rows.size, previewRule(rule))
+        assertEquals(rows.size, applyRuleToHistory(rule))
+        assertEquals(rows.size + 1, importBackupJson(exportBackupJson()))
+        val edited = observeActiveEntries().first().filter { it.categoryId == "daily" }
+        assertEquals(501, edited.count { it.note == "原备注" })
+        assertEquals(500, edited.count { it.note == "规则备注" })
+        assertEquals(1, observePendingDuplicates().first().size)
+    }
+
+    @Test fun batchWithoutTradeNumbersKeepsFingerprintIdentityAcrossChunks() = exercise {
+        val batch = List(901) { i ->
+            capture.copy(fingerprint = "zero-$i", originalAmountMinor = 0)
+        }
+        assertTrue(ingestDrafts(batch).all { it is IngestOutcome.Inserted && it.ignored })
+        assertTrue(ingestDrafts(batch.reversed()).all { it is IngestOutcome.Skipped })
+        assertEquals(901, observeIgnoredEntries().first().size)
+        assertTrue(ingestDrafts(emptyList()).isEmpty())
+    }
 }

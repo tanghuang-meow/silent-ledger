@@ -32,6 +32,8 @@ internal class Ingestion(
     private val now: Long,
     private val ignore: IgnoreRuleEngine,
 ) {
+    private var mayHaveUnlinkedRefunds = true
+
     suspend fun ingest(draft: ParsedTransactionDraft): IngestOutcome {
         val d = ignore.apply(draft.checked())
         return existing(d.fingerprint, d.sourceType.tradeKey(d.externalTradeNo, d.originalType ?: d.type))
@@ -40,21 +42,36 @@ internal class Ingestion(
 
     /** Reserve only new identities before matching. No second pass over the database is needed. */
     suspend fun ingestAll(drafts: List<ParsedTransactionDraft>): List<IngestOutcome> {
-        val fingerprints = HashSet<String>()
-        val trades = HashSet<String>()
         val rows = drafts.map { ignore.apply(it.checked()) }
-        val skipped = rows.map { d ->
-            val trade = d.sourceType.tradeKey(d.externalTradeNo, d.originalType ?: d.type)
-            if (d.fingerprint in fingerprints || (trade != null && trade in trades)) {
-                IngestOutcome.Skipped("批次内重复来源或平台交易单号")
-            } else existing(d.fingerprint, trade).also { prior ->
-                if (prior == null) {
-                    fingerprints.add(d.fingerprint)
-                    if (trade != null) trades.add(trade)
-                }
-            }
+        val tradeKeys = rows.map { it.sourceType.tradeKey(it.externalTradeNo, it.originalType ?: it.type) }
+        val fingerprints = HashMap<String, IngestOutcome.Skipped>()
+        val trades = HashMap<String, IngestOutcome.Skipped>()
+        fun reserve(fingerprint: String, trade: String?, reason: IngestOutcome.Skipped) {
+            fingerprints[fingerprint] = reason
+            if (trade != null) trades[trade] = reason
         }
-        val engine = DefaultDeduplicationEngine(rows.filterIndexed { i, _ -> skipped[i] == null })
+        // 450 pairs leave room under the 999-variable limit on older Android SQLite.
+        // Read only identities: decoding the queued draft or the entire source here is unnecessary.
+        val known = IngestOutcome.Skipped("已记录的来源或平台交易单号")
+        val pending = IngestOutcome.Skipped("已在待核对列表")
+        val repeated = IngestOutcome.Skipped("批次内重复来源或平台交易单号")
+        for (start in rows.indices step 450) {
+            val end = minOf(rows.size, start + 450)
+            val keys = rows.subList(start, end).map { it.fingerprint }
+            val numbers = tradeKeys.subList(start, end).filterNotNull()
+            dao.knownKeys(keys, numbers).forEach { reserve(it.fingerprint, it.tradeKey, known) }
+            dao.waitingKeys(keys, numbers).forEach { reserve(it.fingerprint, it.tradeKey, pending) }
+        }
+        val skipped = rows.mapIndexed { i, row ->
+            val trade = tradeKeys[i]
+            val prior = fingerprints[row.fingerprint] ?: trade?.let(trades::get)
+            if (prior == null) reserve(row.fingerprint, trade, repeated)
+            prior
+        }
+        val fresh = rows.filterIndexed { i, _ -> skipped[i] == null }
+        if (fresh.isEmpty()) return skipped.requireNoNulls()
+        mayHaveUnlinkedRefunds = fresh.any { it.type == EntryType.REFUND } || dao.hasUnresolvedRefunds()
+        val engine = DefaultDeduplicationEngine(fresh)
         return rows.mapIndexed { i, d -> skipped[i] ?: record(d, engine) }
     }
 
@@ -154,7 +171,7 @@ internal class Ingestion(
         )
         dao.updateEntry(EntryRow(updated))
         if (updated.type == EntryType.EXPENSE && updated.categoryId != entry.categoryId) {
-            dao.categorizeRefunds(updated.id, updated.categoryId, now)
+            dao.categorizeRefunds(listOf(updated.id), updated.categoryId, now)
         }
         saveSource(updated, d)
     }
@@ -194,7 +211,7 @@ internal class Ingestion(
     private suspend fun reconcile(entry: LedgerEntry, d: EntrySource) {
         when (entry.type) {
             EntryType.REFUND -> if (entry.linkedEntryId == null) tryLink(entry)
-            EntryType.EXPENSE -> if (d.externalTradeNo != null || d.merchantOrderNo != null) {
+            EntryType.EXPENSE -> if (mayHaveUnlinkedRefunds && (d.externalTradeNo != null || d.merchantOrderNo != null)) {
                 // Exports are often newest first. Reconsider older unmatched refund rows.
                 dao.unresolved(d.externalTradeNo, d.merchantOrderNo).forEach { tryLink(it.entry) }
             }

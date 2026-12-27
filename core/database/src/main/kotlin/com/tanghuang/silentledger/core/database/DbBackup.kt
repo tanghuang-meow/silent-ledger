@@ -150,8 +150,10 @@ internal data class LedgerBackup(
         dao.clearPairs()
         dao.clearIgnoreRules()
         val types = entries.associate { it.id to (it.originalType ?: it.type) }
-        entries.forEach { dao.insertEntry(EntryRow(it)) }
-        sources.forEach { dao.insertSource(SourceRow.forEntry(it, types.getValue(it.entryId))) }
+        entries.chunked(500).forEach { chunk -> dao.insertEntries(chunk.map(::EntryRow)) }
+        sources.chunked(500).forEach { chunk ->
+            dao.insertSources(chunk.map { SourceRow.forEntry(it, types.getValue(it.entryId)) })
+        }
         reviews.forEach { dao.insertReview(ReviewRow(it)) }
         rules.forEach { dao.saveRule(RuleRow(it)) }
         fixedExpenses.forEach { dao.saveFixed(FixedRow(it)) }

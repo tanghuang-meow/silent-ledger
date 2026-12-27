@@ -3,12 +3,27 @@ package com.tanghuang.silentledger.core.database
 import androidx.room.*
 import com.tanghuang.silentledger.core.model.CurrencyCode
 import com.tanghuang.silentledger.core.model.EntryType
+import com.tanghuang.silentledger.core.model.SourceType
 import kotlinx.coroutines.flow.Flow
 import java.time.Instant
 import java.time.YearMonth
 import java.time.ZoneOffset
 
 internal data class MonthlyAmounts(val spent: Long, val received: Long)
+internal data class IdentityRow(val fingerprint: String, val tradeKey: String?)
+internal data class RuleObservation(
+    val entryId: String,
+    val type: EntryType,
+    val originalAmountMinor: Long,
+    val currency: CurrencyCode,
+    val amountCnyFen: Long,
+    val note: String,
+    val rawMerchant: String,
+    val paymentChannel: String?,
+    val rawTimestampEpochMs: Long,
+    val sourceType: SourceType,
+    val fingerprint: String,
+)
 
 @Dao
 internal interface LedgerDao {
@@ -48,6 +63,14 @@ internal interface LedgerDao {
     suspend fun nearby(lo: Long, hi: Long, amount: Long, currency: CurrencyCode, type: EntryType): List<EntryRow>
     @Query("SELECT * FROM sources WHERE entryId IN (:ids) AND deletedAtEpochMs IS NULL")
     suspend fun sourcesFor(ids: List<String>): List<SourceRow>
+    @Query("SELECT fingerprint, tradeKey FROM sources WHERE fingerprint IN (:keys) OR tradeKey IN (:trades)")
+    suspend fun knownKeys(keys: List<String>, trades: List<String>): List<IdentityRow>
+    @Query("""SELECT draftKey AS fingerprint, tradeKey FROM reviews
+        WHERE (draftKey IN (:keys) OR tradeKey IN (:trades)) AND status='PENDING' AND deletedAtEpochMs IS NULL""")
+    suspend fun waitingKeys(keys: List<String>, trades: List<String>): List<IdentityRow>
+    @Query("""SELECT EXISTS(SELECT 1 FROM entries WHERE type='REFUND' AND linkedEntryId IS NULL
+        AND deletedAtEpochMs IS NULL)""")
+    suspend fun hasUnresolvedRefunds(): Boolean
     @Query("SELECT * FROM sources WHERE fingerprint=:key OR tradeKey=:trade LIMIT 1")
     suspend fun known(key: String, trade: String?): SourceRow?
     @Query("SELECT * FROM reviews WHERE (draftKey=:key OR tradeKey=:trade) AND status='PENDING' AND deletedAtEpochMs IS NULL LIMIT 1")
@@ -82,11 +105,23 @@ internal interface LedgerDao {
         GROUP BY strftime('%Y-%m', occurredAtEpochMs/1000, 'unixepoch', '+8 hours')""")
     suspend fun dashboardAmounts(start: Long, end: Long): List<MonthlyAmounts>
 
+    @Query("""SELECT s.entryId, e.type, e.originalAmountMinor, e.currency, e.amountCnyFen, e.note,
+        s.rawMerchant, s.paymentChannel, s.rawTimestampEpochMs, s.sourceType, s.fingerprint
+        FROM sources s JOIN entries e ON e.id=s.entryId
+        WHERE e.deletedAtEpochMs IS NULL AND s.deletedAtEpochMs IS NULL AND e.type NOT IN ('IGNORED','REFUND')""")
+    suspend fun ruleObservations(): List<RuleObservation>
+
+    @Query("""UPDATE entries SET categoryId=:category, needsCategoryReview=0, updatedAtEpochMs=:now,
+        note=COALESCE(:note,note) WHERE id IN (:ids)""")
+    suspend fun applyCategory(ids: List<String>, category: String, note: String?, now: Long)
+    @Query("""UPDATE entries SET categoryId=:category, needsCategoryReview=0, updatedAtEpochMs=:now
+        WHERE linkedEntryId IN (:ids) AND type='REFUND' AND deletedAtEpochMs IS NULL AND categoryId!=:category""")
+    suspend fun categorizeRefunds(ids: List<String>, category: String, now: Long)
+
+    @Insert suspend fun insertEntries(rows: List<EntryRow>)
+    @Insert suspend fun insertSources(rows: List<SourceRow>)
     @Insert suspend fun insertEntry(row: EntryRow)
     @Update suspend fun updateEntry(row: EntryRow)
-    @Query("""UPDATE entries SET categoryId=:category, needsCategoryReview=0, updatedAtEpochMs=:now
-        WHERE linkedEntryId=:purchase AND type='REFUND' AND deletedAtEpochMs IS NULL AND categoryId!=:category""")
-    suspend fun categorizeRefunds(purchase: String, category: String, now: Long)
     @Insert suspend fun insertSource(row: SourceRow)
     @Insert suspend fun insertReview(row: ReviewRow)
     @Update suspend fun updateReview(row: ReviewRow)
