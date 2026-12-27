@@ -10,14 +10,35 @@
 val repository: LedgerRepository = RoomLedgerRepository.create(applicationContext)
 val payments = AccessibilitySessionDebouncer()
 val alerts = DefaultOverseasSmsParser()
-val statements = CompositeBillCsvParser()
+val statements = CompositeBillStatementParser()
 ```
 
-- 仅在用户开启服务后传入微信或支付宝的 `ScreenSnapshot`。按采集顺序调用 `payments.offer(snapshot)`，两次有效采样一致可以出单。若只有一帧，延迟 `payments.settleMs`（默认 500 ms）后调用 `payments.flush(System.currentTimeMillis())`，最长缓冲 2 秒。有新帧时取消旧定时任务。缺商户、缺金额、页面含历史账单标记等情形返回 null。离开页面取消定时任务，勿逐帧 reset，否则会清除 45 秒冷却记录。
+- 仅在用户开启服务后传入下表支持的 `ScreenSnapshot`。按采集顺序调用 `payments.offer(snapshot)`，两次有效采样一致可以出单。若只有一帧，延迟 `payments.settleMs`（默认 500 ms）后调用 `payments.flush(System.currentTimeMillis())`，最长缓冲 2 秒。有新帧时取消旧定时任务。零元、缺商户、缺金额、页面含历史账单标记等情形返回 null。离开页面取消定时任务，勿逐帧 reset，否则会清除 45 秒冷却记录。
 - 已获用户授权的短信，先按消息拼接分段，用 `alerts.parse(sender, body, timestampMillis)`。同一条短信重试沿用原始时间戳。解析返回 null 即忽略，勿持久化或记录原短信、屏幕树、验证码。银行名称与服务号只作为格式线索。
-- 用 `statements.parse(bytes, fileName)` 识别微信、支付宝新旧版 CSV。读取前限制为 8 MiB，单文件最多 5 万行，支持 UTF-8、UTF-8 BOM 和 GB18030。向用户显示 `warnings` 和 `skippedRows`。只有退款状态、没有独立退款明细时保留原支出并提示核对。结构错误拒收整个文件，行级错误只跳过该行。
+- 用 `statements.parse(bytes, fileName)` 识别微信、支付宝 CSV 和 XLSX。选择器同时接受 `text/csv` 和 `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`。应用层读取数据时限制为 8 MiB，解析器按文件头分流，旧的 `CompositeBillCsvParser` 仍可单独使用。两种格式共用交易指纹、退款关联和单号清洗逻辑。向用户显示 `warnings` 和 `skippedRows`。只有退款状态、没有独立退款明细时保留原支出并提示核对。
+- CSV 支持 UTF-8、UTF-8 BOM、GBK 和 GB18030。日期与时间可用制表符或连续空白分隔。引号内可换行，末尾未闭合时保留之前的完整记录并提示跳过残段。列数不符的行单独跳过，其他引号结构错误拒收整份文件。
+- XLSX 读取 `xl/worksheets/sheet1.xml`，支持 UTF-8 XML、共享及内联文本、日期样式、1900 和 1904 日期系统，时间按 UTC+8 解释。公式行跳过并告警。拒绝 DTD、外部实体、异常路径、超限 ZIP 和损坏的 XML。每次扫描累计解压上限为 64 MiB，最多 256 个成员。两种格式最多 5 万行，XLSX 含表头与说明行。请直接选择原始导出文件，避免编辑器将长单号保存为舍入后的数值。
 - 解析成功后调用 `repository.ingestDraft(draft)` 或 `repository.ingestDrafts(result.drafts)`。批量结果与输入顺序一致。四种结果为 Inserted、AttachedToExisting、QueuedDuplicate 和 Skipped。重复导入和等待复核中的来源均不重复入账。手工新建用独立 UUID 做 fingerprint，重试复用该值。
 - 需要自定义离线汇率时，传入 `RoomLedgerRepository.create(context, rates)`，实现 `FxRateProvider`。短信给出的人民币值优先。默认值为内置估算汇率，界面可按 `fxRateSource == "builtin-estimate"` 标注估算。待复核的汇率也按首次接收时保存。没有在线汇率服务。
+
+## 支付页与跨应用合并
+
+| 应用 | 包名 | SourceType |
+| --- | --- | --- |
+| 微信 | `com.tencent.mm` | `WECHAT_ACCESSIBILITY` |
+| 支付宝 | `com.eg.android.AlipayGphone` | `ALIPAY_ACCESSIBILITY` |
+| 京东 | `com.jingdong.app.mall` | `JD_ACCESSIBILITY` |
+| 美团、美团外卖 | `com.sankuai.meituan`、`com.sankuai.meituan.takeoutnew` | `MEITUAN_ACCESSIBILITY` |
+| 抖音 | `com.ss.android.ugc.aweme` | `DOUYIN_ACCESSIBILITY` |
+
+`CompositeAccessibilityParser` 统一路由。商户页明确标注微信或支付宝付款时跳过。否则，一条钱包采集和一条商户采集的人民币支出金额完全一致且时间差不超过 90 秒时，自动配对一次。多个候选优先选择时间最近的未配对记录。保留商户名、商品备注和钱包付款方式，官方账单可根据钱包原始商户继续补单号。不同消费在窗口内恰好同额仍有误合并风险。两个钱包之间、两个商户应用之间以及账单文件均不使用这条 90 秒规则。
+
+## 隔离与恢复
+
+- `observeActiveEntries()` 排除隔离项，`observeIgnoredEntries()` 仅返回未删除的隔离项。用 `IngestOutcome.Inserted.ignored` 区分新增有效记录和新增隔离记录，分别计数。零元小票默认隔离，保留单号与指纹，跳过模糊复核。即使手动恢复零元记录，也不参与统计和商户排行。正金额的“不计收支”按转账处理。
+- `observeIgnoreRules()` 的首项为默认启用的 `IgnoreRule.zero`。用 `saveIgnoreRule(IgnoreRule.zero.copy(enabled = false))` 关闭全局零元隔离，`deleteIgnoreRule(IgnoreRule.ZERO_ID)` 也会关闭。关闭后仍检查自定义规则，未命中时按原方向入账。规则只影响后续入账。
+- 自定义规则使用独立 id。示例为 `saveIgnoreRule(IgnoreRule(id, "示例水站", paymentChannelContains = "通用小票", onlyZeroAmount = true))`。商户关键词必填，付款方式可选，条件同时匹配。设为 `onlyZeroAmount = false` 时正金额也会隔离。用 `deleteIgnoreRule(id)` 删除自定义规则。
+- 展示 `LedgerEntry.ignoreReason`。恢复时建议调用 `restoreIgnoredEntry(entry.id, entry.originalType ?: EntryType.EXPENSE)`，可手选其他有效方向，省略第二参数默认支出。原位恢复会清除原因、重新分类并尝试关联退款，保留来源、汇率及原交易方向以防重复导入。
 
 ## 核对、规则、预算
 
@@ -30,11 +51,12 @@ val statements = CompositeBillCsvParser()
 
 ## 备份与验证
 
-`exportBackupJson()` 返回带版本号的本地明文 JSON，包含来源、软删记录、规则、预算、全部复核状态与保留指纹。只写入用户选择的文件，勿写日志或上传。用户明确确认替换后再调用 `importBackupJson(json)`。它校验版本、来源、金额和关联关系，再在同一事务内替换数据，返回恢复的有效账单数。不要在主线程读取大文件。
+`RoomLedgerRepository.create(context)` 自动注册 `SilentLedgerDatabase.MIGRATION_1_2`，自建 Room 实例时需显式注册。v1 升级保留原表和记录，新增两个可空字段及隔离规则表。
+
+`exportBackupJson()` 返回 v2 本地明文 JSON，包含来源、软删记录、隔离记录和规则、预算、全部复核状态与保留指纹。只写入用户选择的文件，勿写日志或上传。用户明确确认替换后再调用 `importBackupJson(json)`。它校验版本、来源、金额和关联关系，再在同一事务内替换数据，返回恢复的有效账单数（不含隔离和软删）。v1 备份仍能恢复，隔离规则回到默认配置。不要在主线程读取大文件。
 
 ```powershell
-.\gradlew.bat :core:model:test :core:engine:test :core:database:compileDebugKotlin :app:assembleDebug
-.\gradlew.bat :core:database:testDebugUnitTest
+.\gradlew.bat :core:model:test :core:engine:test :core:database:testDebugUnitTest :app:assembleDebug
 ```
 
-数据库测试使用 Robolectric API 34 和内存 Room。测试短信、页面和 CSV 均为构造样例。真机需另行验证 vivo 后台运行、各钱包版本的无障碍可见字段，以及实际发卡行的短信变体。
+整包构建需要界面层支持新增的三种 SourceType。数据库测试使用 Robolectric API 34、内存 Room 以及按 v1 导出 schema 创建的磁盘数据库。测试短信、页面和账单均为脱敏构造样例。真机需另行验证 vivo 后台运行、各版本支付页的无障碍可见字段、原始导出文件及实际发卡行的短信变体。

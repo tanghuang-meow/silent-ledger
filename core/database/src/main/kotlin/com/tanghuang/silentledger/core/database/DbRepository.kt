@@ -24,13 +24,51 @@ class RoomLedgerRepository(
     }
 
     override fun observeActiveEntries() = dao.active().map { it.map(EntryRow::entry) }
+    override fun observeIgnoredEntries() = dao.ignored().map { it.map(EntryRow::entry) }
+    override fun observeIgnoreRules() = dao.watchIgnoreRules().map { rows ->
+        IgnoreRuleEngine(rows.map { it.rule }).effectiveRules
+    }
+
+    override suspend fun saveIgnoreRule(rule: IgnoreRule) {
+        IgnoreRuleEngine.validate(rule)
+        db.withTransaction {
+            val now = clock()
+            dao.saveIgnoreRule(IgnoreRow(rule.copy(
+                merchantKeyword = rule.merchantKeyword.trim(),
+                paymentChannelContains = rule.paymentChannelContains?.trim()?.ifEmpty { null },
+                createdAtEpochMs = dao.ignoreRule(rule.id)?.rule?.createdAtEpochMs ?: now,
+                updatedAtEpochMs = now, deletedAtEpochMs = null,
+            )))
+        }
+    }
+
+    override suspend fun deleteIgnoreRule(id: String) {
+        // Disabling the built-in switch persists across restart, migration and backup restore.
+        if (id == IgnoreRule.ZERO_ID) return saveIgnoreRule(IgnoreRule.zero.copy(enabled = false))
+        db.withTransaction {
+            val rule = dao.ignoreRule(id)?.rule ?: return@withTransaction
+            val now = clock()
+            dao.saveIgnoreRule(IgnoreRow(rule.copy(deletedAtEpochMs = now, updatedAtEpochMs = now)))
+        }
+    }
+
+    override suspend fun restoreIgnoredEntry(entryId: String, targetType: EntryType) {
+        require(targetType != EntryType.IGNORED)
+        db.withTransaction {
+            val entry = requireNotNull(dao.entry(entryId)).entry
+            if (entry.type == EntryType.IGNORED) pipeline(clock()).restore(entry, targetType)
+        }
+    }
     override fun observePendingDuplicates() = dao.pending().map { it.map(ReviewRow::review) }
     override fun observeCategoryRules() = dao.watchRules().map { it.map(RuleRow::rule) }
     override fun observeFixedExpenses() = dao.watchFixed().map { it.map(FixedRow::item) }
     override fun observeSourcesForEntry(entryId: String) = dao.watchSources(entryId).map { it.map(SourceRow::source) }
     override fun observeMonthlyBudget(year: Int, month: Int) = dao.watchBudget(YearMonth.of(year, month).toString())
 
-    private suspend fun pipeline(now: Long) = Ingestion(dao, dao.rules().map { it.rule }, categories, dedup, rates, now)
+    private suspend fun pipeline(now: Long) = Ingestion(
+        dao, dao.rules().map { it.rule }, categories, dedup, rates, now,
+        IgnoreRuleEngine(dao.ignoreRules().map { it.rule }),
+    )
 
     override suspend fun ingestDraft(draft: ParsedTransactionDraft): IngestOutcome =
         db.withTransaction { pipeline(clock()).ingest(draft) }

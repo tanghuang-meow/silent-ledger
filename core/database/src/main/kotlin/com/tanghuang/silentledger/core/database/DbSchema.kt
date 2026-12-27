@@ -2,6 +2,8 @@ package com.tanghuang.silentledger.core.database
 
 import android.content.Context
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.tanghuang.silentledger.core.engine.tradeKey
 import com.tanghuang.silentledger.core.model.*
 import kotlinx.serialization.Serializable
@@ -55,6 +57,9 @@ internal data class RuleRow(@Embedded val rule: CategoryRule)
 @Entity(tableName = "fixed_items", primaryKeys = ["id"])
 internal data class FixedRow(@Embedded val item: FixedExpenseItem)
 
+@Entity(tableName = "ignore_rules", primaryKeys = ["id"])
+internal data class IgnoreRow(@Embedded val rule: IgnoreRule)
+
 @Serializable
 @Entity(tableName = "budgets")
 internal data class BudgetRow(
@@ -80,20 +85,35 @@ internal class Converters {
 
 @Database(
     entities = [EntryRow::class, SourceRow::class, ReviewRow::class, RuleRow::class, FixedRow::class,
-        BudgetRow::class, KeptPairRow::class],
-    version = 1, exportSchema = true,
+        BudgetRow::class, KeptPairRow::class, IgnoreRow::class],
+    version = 2, exportSchema = true,
 )
 @TypeConverters(Converters::class)
 abstract class SilentLedgerDatabase : RoomDatabase() {
     internal abstract fun ledgerDao(): LedgerDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE entries ADD COLUMN originalType TEXT")
+                db.execSQL("ALTER TABLE entries ADD COLUMN ignoreReason TEXT")
+                db.execSQL(
+                    """CREATE TABLE ignore_rules (
+                        id TEXT NOT NULL PRIMARY KEY, merchantKeyword TEXT NOT NULL,
+                        paymentChannelContains TEXT, onlyZeroAmount INTEGER NOT NULL,
+                        enabled INTEGER NOT NULL, createdAtEpochMs INTEGER NOT NULL,
+                        updatedAtEpochMs INTEGER NOT NULL, deletedAtEpochMs INTEGER
+                    )""",
+                )
+            }
+        }
+
         @Volatile private var instance: SilentLedgerDatabase? = null
 
         fun getInstance(context: Context): SilentLedgerDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext, SilentLedgerDatabase::class.java, "silent-ledger.db",
-            ).build().also { instance = it }
+            ).addMigrations(MIGRATION_1_2).build().also { instance = it }
         }
     }
 }

@@ -6,7 +6,7 @@ import java.nio.charset.Charset
 import java.nio.charset.UnsupportedCharsetException
 
 /** An error with a safe, fixed diagnostic. Never include file names, field values or exception text. */
-internal class InvalidBillCsv(val diagnostic: String) : Exception()
+internal class InvalidBillCsv(val diagnostic: String, val truncatedRecord: Boolean = false) : Exception()
 
 internal fun decodeBillCsv(bytes: ByteArray): String {
     if (bytes.isEmpty()) throw InvalidBillCsv("账单文件为空。")
@@ -36,7 +36,8 @@ internal fun decodeBillCsv(bytes: ByteArray): String {
 
 /**
  * Reads a single record at a time. Quoted fields preserve CRLF, CR and LF, including empty
- * lines. An invalid quote makes record boundaries ambiguous, so reject the file atomically.
+ * lines. An open quote at EOF invalidates the entire unfinished tail, never a previous
+ * complete record. Other invalid quoting is a structural error and aborts the file.
  */
 internal class BillCsvReader(private val text: String) {
     private var offset = 0
@@ -110,7 +111,7 @@ internal class BillCsvReader(private val text: String) {
             }
             if (field.length > 8192) throw InvalidBillCsv("第 $start 行字段过长，请检查文件。")
         }
-        if (quoted) invalid()
+        if (quoted) throw InvalidBillCsv("第 $start 行引号未闭合，已跳过该行及后续残缺内容。", truncatedRecord = true)
         appendField()
         return row
     }

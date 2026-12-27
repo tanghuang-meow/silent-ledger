@@ -8,7 +8,8 @@ internal fun newId() = UUID.randomUUID().toString()
 
 internal fun ParsedTransactionDraft.checked(): ParsedTransactionDraft {
     require(fingerprint.isNotBlank() && fingerprint.length <= 512 && merchant.isNotBlank())
-    require(originalAmountMinor > 0 && occurredAtEpochMs in 0..253402300799999L && confidence in 0f..1f)
+    require(originalAmountMinor >= 0 && occurredAtEpochMs in 0..253402300799999L && confidence in 0f..1f)
+    if (originalAmountMinor == 0L) require(explicitCnyFen == null || explicitCnyFen == 0L)
     require(merchant.length <= 4096 && note.length <= 16384 && rawSnippet.length <= 1024)
     require(listOf(paymentChannel, externalTradeNo, relatedExternalTradeNo, merchantOrderNo).all {
         it == null || it.length <= 1024
@@ -29,18 +30,25 @@ internal class Ingestion(
     private val dedup: DeduplicationEngine,
     private val rates: FxRateProvider,
     private val now: Long,
+    private val ignore: IgnoreRuleEngine,
 ) {
     suspend fun ingest(draft: ParsedTransactionDraft): IngestOutcome {
-        if (draft.type == EntryType.IGNORED) return IngestOutcome.Skipped("非记账项目")
-        val d = draft.checked()
-        val trade = d.sourceType.tradeKey(d.externalTradeNo, d.type)
+        val d = ignore.apply(draft.checked())
+        val trade = d.sourceType.tradeKey(d.externalTradeNo, d.originalType ?: d.type)
         val known = dao.known(d.fingerprint, trade)
         if (known != null) return IngestOutcome.Skipped("已记录的来源或平台交易单号")
         if (dao.waiting(d.fingerprint, trade) != null) return IngestOutcome.Skipped("已在待核对列表")
-        val fx = d.resolveFx(rates)
+        val fx = if (d.originalAmountMinor == 0L) {
+            FxConversionResult(0, d.currency.defaultRateToCnyMicros, "zero-receipt")
+        } else d.resolveFx(rates)
+        // Zero receipts are separate observations, even if multiple swipes occur within a second.
+        // Exact source/trade identity above is still authoritative after a restore or rule change.
+        if (d.type == EntryType.IGNORED || d.originalAmountMinor == 0L) {
+            return IngestOutcome.Inserted(insert(d, fx), ignored = d.type == EntryType.IGNORED)
+        }
         val t = d.occurredAtEpochMs
-        val entries = dao.nearby(t - 600_000L, t + 600_000L).map { it.entry }
-            .filter { it.originalAmountMinor == d.originalAmountMinor && it.currency == d.currency && it.type == d.type }
+        val entries = dao.nearby(t - 600_000L, t + 600_000L, d.originalAmountMinor, d.currency, d.type)
+            .map { it.entry }
         val sources = entries.map { it.id }.chunked(500).flatMap { dao.sourcesFor(it) }.map { it.source }
         val keys = sources.map { DefaultDeduplicationEngine.pairFingerprint(it.fingerprint, d.fingerprint) }
         val kept = keys.chunked(500).flatMap { dao.kept(it) }.toSet()
@@ -60,13 +68,16 @@ internal class Ingestion(
     }
 
     suspend fun insert(d: ParsedTransactionDraft, fx: FxConversionResult): String {
-        val category = categories.categorize(d.copy(explicitCnyFen = fx.amountCnyFen), rules)
+        val category = if (d.type == EntryType.IGNORED) CategoryMatchResult(DefaultCategories.UNCATEGORIZED, null)
+            else categories.categorize(d.copy(explicitCnyFen = fx.amountCnyFen), rules)
         val entry = LedgerEntry(
             id = newId(), type = d.type, originalAmountMinor = d.originalAmountMinor, currency = d.currency,
             amountCnyFen = fx.amountCnyFen, fxRateToCnyMicros = fx.rateToCnyMicros, fxRateSource = fx.rateSource,
             merchant = d.merchant, categoryId = category.categoryId, accountName = d.paymentChannel.orEmpty(),
             note = d.note.ifBlank { category.suggestedNote.orEmpty() }, occurredAtEpochMs = d.occurredAtEpochMs,
-            needsCategoryReview = category.needsReview, isRecurring = d.sourceType == SourceType.RECURRING,
+            needsCategoryReview = d.originalAmountMinor > 0 && category.needsReview,
+            isRecurring = d.sourceType == SourceType.RECURRING,
+            originalType = d.originalType, ignoreReason = d.ignoreReason,
             createdAtEpochMs = now, updatedAtEpochMs = now,
         )
         dao.insertEntry(EntryRow(entry))
@@ -78,12 +89,25 @@ internal class Ingestion(
         val entry = requireNotNull(dao.entry(id)).entry
         require(entry.type == d.type && entry.currency == d.currency && entry.originalAmountMinor == d.originalAmountMinor)
         val channel = d.paymentChannel.orEmpty()
+        val merchantApp = d.sourceType.isMerchantCapture()
+        val wallet = d.sourceType.isWalletCapture()
+        val previousSources = dao.sourcesFor(id).map { it.source }
+        val fromStore = previousSources.any { it.sourceType.isMerchantCapture() }
+        val hasWallet = previousSources.any { it.sourceType.isWalletCapture() }
         val imported = d.sourceType == SourceType.WECHAT_BILL_IMPORT || d.sourceType == SourceType.ALIPAY_BILL_IMPORT
         val precise = channel.any(Char::isDigit) && !entry.accountName.any(Char::isDigit)
-        val prefer = entry.accountName.isBlank() || precise || (imported && !entry.accountName.any(Char::isDigit))
+        val prefer = entry.accountName.isBlank() || (wallet && fromStore) ||
+            (!(merchantApp && hasWallet) && (precise || (imported && !entry.accountName.any(Char::isDigit))))
+        val merchant = if (merchantApp && hasWallet) d.merchant else entry.merchant
+        val note = if (merchantApp && hasWallet && d.note.isNotBlank()) {
+            listOf(entry.note, d.note).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+        } else entry.note.ifBlank { d.note }
+        val revised = if (entry.needsCategoryReview && merchantApp) categories.categorize(d, rules) else null
         val updated = entry.copy(
             accountName = if (channel.isNotBlank() && prefer) channel else entry.accountName,
-            note = entry.note.ifBlank { d.note }, updatedAtEpochMs = now,
+            merchant = merchant, note = note, updatedAtEpochMs = now,
+            categoryId = revised?.categoryId ?: entry.categoryId,
+            needsCategoryReview = revised?.needsReview ?: entry.needsCategoryReview,
         )
         dao.updateEntry(EntryRow(updated))
         saveSource(updated, d)
@@ -98,7 +122,30 @@ internal class Ingestion(
             merchantOrderNo = d.merchantOrderNo, relatedExternalTradeNo = d.relatedExternalTradeNo,
             createdAtEpochMs = now,
         )
-        dao.insertSource(SourceRow.forEntry(source, entry.type))
+        dao.insertSource(SourceRow.forEntry(source, entry.originalType ?: entry.type))
+        reconcile(entry, source)
+    }
+
+    /** Restore in place, preserving the source, exchange-rate snapshot and original trade identity. */
+    suspend fun restore(entry: LedgerEntry, target: EntryType) {
+        val sources = dao.sourcesFor(entry.id).map { it.source }
+        val source = sources.first()
+        val draft = ParsedTransactionDraft(
+            target, entry.originalAmountMinor, entry.currency, entry.amountCnyFen,
+            entry.merchant, source.paymentChannel, entry.occurredAtEpochMs, source.sourceType,
+            fingerprint = source.fingerprint,
+        )
+        val category = categories.categorize(draft, rules)
+        val restored = entry.copy(
+            type = target, ignoreReason = null, updatedAtEpochMs = now,
+            categoryId = category.categoryId, note = entry.note.ifBlank { category.suggestedNote.orEmpty() },
+            needsCategoryReview = entry.originalAmountMinor > 0 && category.needsReview,
+        )
+        dao.updateEntry(EntryRow(restored))
+        if (restored.originalAmountMinor > 0) sources.forEach { reconcile(restored, it) }
+    }
+
+    private suspend fun reconcile(entry: LedgerEntry, d: EntrySource) {
         when (entry.type) {
             EntryType.REFUND -> if (entry.linkedEntryId == null) tryLink(entry)
             EntryType.EXPENSE -> if (d.externalTradeNo != null || d.merchantOrderNo != null) {

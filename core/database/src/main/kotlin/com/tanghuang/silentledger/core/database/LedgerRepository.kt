@@ -5,6 +5,8 @@ import com.tanghuang.silentledger.core.model.DuplicateCandidate
 import com.tanghuang.silentledger.core.model.EntrySource
 import com.tanghuang.silentledger.core.model.FixedExpenseItem
 import com.tanghuang.silentledger.core.model.LedgerEntry
+import com.tanghuang.silentledger.core.model.EntryType
+import com.tanghuang.silentledger.core.model.IgnoreRule
 import com.tanghuang.silentledger.core.model.ParsedTransactionDraft
 import kotlinx.coroutines.flow.Flow
 
@@ -13,6 +15,11 @@ import kotlinx.coroutines.flow.Flow
  */
 interface LedgerRepository {
     fun observeActiveEntries(): Flow<List<LedgerEntry>>
+    fun observeIgnoredEntries(): Flow<List<LedgerEntry>>
+    fun observeIgnoreRules(): Flow<List<IgnoreRule>>
+    suspend fun saveIgnoreRule(rule: IgnoreRule)
+    suspend fun deleteIgnoreRule(id: String)
+    suspend fun restoreIgnoredEntry(entryId: String, targetType: EntryType = EntryType.EXPENSE)
     fun observePendingDuplicates(): Flow<List<DuplicateCandidate>>
     fun observeCategoryRules(): Flow<List<CategoryRule>>
     fun observeFixedExpenses(): Flow<List<FixedExpenseItem>>
@@ -41,7 +48,7 @@ interface LedgerRepository {
 }
 
 sealed interface IngestOutcome {
-    data class Inserted(val entryId: String) : IngestOutcome
+    data class Inserted(val entryId: String, val ignored: Boolean = false) : IngestOutcome
     data class AttachedToExisting(val entryId: String) : IngestOutcome
     data class QueuedDuplicate(val candidateId: String) : IngestOutcome
     data class Skipped(val reason: String) : IngestOutcome

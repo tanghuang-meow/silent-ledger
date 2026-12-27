@@ -20,6 +20,9 @@ enum class SourceType {
     ALIPAY_BILL_IMPORT,
     MANUAL,
     RECURRING,
+    JD_ACCESSIBILITY,
+    MEITUAN_ACCESSIBILITY,
+    DOUYIN_ACCESSIBILITY,
 }
 
 @Serializable
@@ -59,6 +62,8 @@ data class LedgerEntry(
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
     val deletedAtEpochMs: Long? = null,
+    val originalType: EntryType? = null,
+    val ignoreReason: String? = null,
 )
 
 @Serializable
@@ -97,7 +102,27 @@ data class ParsedTransactionDraft(
     val note: String = "",
     val confidence: Float = 1.0f,
     val merchantOrderNo: String? = null,
+    val originalType: EntryType? = null,
+    val ignoreReason: String? = null,
 )
+
+/** Blank merchant is reserved for the built-in all-zero rule. Rules affect new observations only. */
+@Serializable
+data class IgnoreRule(
+    val id: String,
+    val merchantKeyword: String,
+    val paymentChannelContains: String? = null,
+    val onlyZeroAmount: Boolean = true,
+    val enabled: Boolean = true,
+    val createdAtEpochMs: Long = 0,
+    val updatedAtEpochMs: Long = createdAtEpochMs,
+    val deletedAtEpochMs: Long? = null,
+) {
+    companion object {
+        const val ZERO_ID = "builtin-zero"
+        val zero = IgnoreRule(ZERO_ID, "")
+    }
+}
 
 @Serializable
 data class DuplicateCandidate(

@@ -223,10 +223,103 @@ class OfficialBillCsvParserTest {
     }
 
     @Test
-    fun zeroAmountNotImported() {
+    fun zeroAmountReceiptIsQuarantinedWithAStableSource() {
         val result = parse("$wechat\n" + purchase.replace("￥100.00", "0.00"))
-        assertTrue(result.drafts.isEmpty())
+        val receipt = result.drafts.single()
+        assertEquals(0, result.skippedRows)
+        assertTrue(result.warnings.isEmpty())
+        assertEquals(EntryType.IGNORED, receipt.type)
+        assertEquals(EntryType.EXPENSE, receipt.originalType)
+        assertEquals("零元预付/小票记录", receipt.ignoreReason)
+        assertEquals(0L, receipt.originalAmountMinor)
+        assertEquals(0L, receipt.explicitCnyFen)
+        assertEquals("0001", receipt.externalTradeNo)
+        val replay = parse("$wechat\n" + purchase.replace("￥100.00", "¥0")).drafts.single()
+        assertEquals(receipt.fingerprint, replay.fingerprint)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["\t", "   ", "\t  \t", "\u3000", "\u00a0\t"])
+    fun dateAndTimeMayBeSeparatedByTabsAndWideSpaces(separator: String) {
+        val raw = aliPurchase.replace(time, "2026-03-01" + separator + "00:10:23")
+        val item = parse("$alipay\n$raw").drafts.single()
+        assertEquals(epoch, item.occurredAtEpochMs)
+        assertEquals(EntryType.EXPENSE, item.type)
+        assertNull(item.ignoreReason)
+        assertNull(item.originalType)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["GB18030", "UTF-8"])
+    fun mixedPrepaidStatementKeepsRealTopUpSeparateFromZeroReceipts(charset: String) {
+        // Fictional merchants, locations and identifiers. Preserve the source layout, including
+        // the padded order numbers, sparse fields, tabs and incomplete public transit rows.
+        val sample = listOf(
+            alipay,
+            "2026-03-01\t16:01:52,交通出行,测试公交,abc***@example.org,西桥",
+            "2026-03-01\t12:44:17,生活服务,示例供水,foo***@example.org,共享饮水,支出,0.00,通用小票,交易成功,000001 ,00101 ,,",
+            "2026-03-01\t12:44:13,生活服务,示例供水,foo***@example.org,共享饮水,支出,0.00,通用小票,交易成功,000002 ,00102 ,,",
+            "2026-03-01\t11:48:04,餐饮美食,示例学校,uni***@example.org,食堂窗口,支出,0.00,一卡通余额,交易成功,000003 ,A03 ,,",
+            "2026-03-01\t05:13:22,投资理财,余额宝,/,余额宝-收益发放,不计收支,0.12,余额宝,交易成功,000004 , ,,",
+            "2026-03-01\t03:30:00,生活服务,示例供水,/,宿舍饮水充值,支出,30.00,花呗,交易成功,000005 ,A05 ,,",
+            "2026-02-28\t18:59:26,教育培训,测试公交,abc***@example.org,示例学校",
+        ).joinToString("\r\n")
+        val result = AlipayBillCsvParser().parse(sample.toByteArray(Charset.forName(charset)))
+        assertEquals(2, result.skippedRows)
+        assertEquals(listOf("第 2 行", "第 8 行"), result.warnings.map { it.take(5) })
+        assertTrue(result.warnings.none { it.contains("example.org") || it.contains("公交") })
+        val receipts = result.drafts.filter { it.type == EntryType.IGNORED }
+        assertEquals(listOf("000001", "000002", "000003"), receipts.map { it.externalTradeNo })
+        assertEquals(listOf("00101", "00102", "A03"), receipts.map { it.merchantOrderNo })
+        assertEquals(listOf("通用小票", "通用小票", "一卡通余额"), receipts.map { it.paymentChannel })
+        assertEquals(3, receipts.map { it.fingerprint }.distinct().size)
+        assertTrue(receipts.all { it.originalType == EntryType.EXPENSE && it.originalAmountMinor == 0L })
+        assertEquals(12L, result.drafts.single { it.type == EntryType.TRANSFER }.originalAmountMinor)
+        assertEquals(3000L, result.drafts.single { it.type == EntryType.EXPENSE }.originalAmountMinor)
+        assertTrue(result.drafts.none { it.type == EntryType.INCOME })
+    }
+
+    @Test
+    fun failedZeroReceiptsDoNotEnterQuarantine() {
+        val result = parse("$alipay\n" + aliPurchase.replace("12.34", "0.00").replace("交易成功", "交易关闭"))
         assertEquals(1, result.skippedRows)
+        assertTrue(result.drafts.isEmpty())
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["\n", "\r\n", "\r"])
+    fun embeddedNewlinesInTransitDescriptionPreserveCellBoundaries(newline: String) {
+        val description = "\"西桥,北站" + newline + "\"\"换乘\"\"" + newline + "校门\""
+        val row = aliPurchase.replace("咖啡店", "示例公交").replace("摩卡", description)
+        val result = parse("$alipay\r\n$row\r\n$aliRefund")
+        assertEquals(2, result.drafts.size)
+        assertTrue(result.warnings.isEmpty())
+        val first = result.drafts.first()
+        assertEquals("示例公交", first.merchant)
+        assertEquals(1234L, first.originalAmountMinor)
+        assertEquals("A01", first.externalTradeNo)
+        assertEquals("花呗", first.paymentChannel)
+    }
+
+    @Test
+    fun splitUnquotedDescriptionCannotBorrowFieldsFromNextPayment() {
+        val split = aliPurchase.replace("摩卡", "西桥\n北站")
+        val result = parse("$alipay\n$split\n$aliPurchase")
+        assertEquals(2, result.skippedRows)
+        assertEquals(2, result.warnings.size)
+        assertEquals("A01", result.drafts.single().externalTradeNo)
+    }
+
+    @Test
+    fun openQuoteAtEofSkipsOnlyUnfinishedRecordWithExplicitWarning() {
+        val truncated = "2026-03-01\t10:10:30,交通出行,示例公交,/,\"北站\r\n更长的内容"
+        val result = parse("$alipay\r\n$aliPurchase\r\n$truncated")
+        assertEquals("A01", result.drafts.single().externalTradeNo)
+        assertEquals(1, result.skippedRows)
+        val warning = result.warnings.single()
+        assertTrue(warning.startsWith("第 3 行"))
+        assertTrue("引号未闭合" in warning)
+        assertFalse("北站" in warning)
     }
 
     @Test
@@ -284,7 +377,7 @@ class OfficialBillCsvParserTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["\"未闭合", "商\"户", "\"花店\"字符"])
+    @ValueSource(strings = ["商\"户", "\"花店\"字符"])
     fun brokenQuotesRejectTheWholeFile(value: String) {
         val bad = purchase.replace("花店", value)
         assertRejected("$wechat\n$purchase\n$bad".toByteArray())

@@ -13,6 +13,7 @@ android {
         minSdk = 28
     }
     testOptions.unitTests.isIncludeAndroidResources = true
+    sourceSets.getByName("test").resources.srcDir("schemas")
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21
