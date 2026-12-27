@@ -91,6 +91,8 @@ data class DailySpendPoint(
     val dayOfMonth: Int,
     val netExpenseCnyFen: Long,
     val incomeCnyFen: Long,
+    val cashOutflowCnyFen: Long = 0,
+    val refundReceivedCnyFen: Long = 0,
 )
 
 data class MonthlyDashboardMetrics(
@@ -103,6 +105,12 @@ data class MonthlyDashboardMetrics(
     val safeBudget: SafeBudgetSummary?,
     val dailyPoints: List<DailySpendPoint>,
     val categoryBreakdowns: List<CategoryBreakdown>,
+    val cashOutflowCnyFen: Long = 0,
+    val cashInflowCnyFen: Long = 0,
+    val appliedRefundCnyFen: Long = 0,
+    val uncategorizedCount: Int = 0,
+    val pendingDuplicateCount: Int = 0,
+    val unlinkedRefundCount: Int = 0,
 )
 
 interface FxRateProvider {

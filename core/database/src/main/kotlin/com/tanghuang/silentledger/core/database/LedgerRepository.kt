@@ -17,14 +17,26 @@ interface LedgerRepository {
     fun observeCategoryRules(): Flow<List<CategoryRule>>
     fun observeFixedExpenses(): Flow<List<FixedExpenseItem>>
     fun observeSourcesForEntry(entryId: String): Flow<List<EntrySource>>
+    fun observeMonthlyBudget(year: Int, month: Int): Flow<Long?>
 
     suspend fun ingestDraft(draft: ParsedTransactionDraft): IngestOutcome
+    suspend fun ingestDrafts(drafts: List<ParsedTransactionDraft>): List<IngestOutcome>
     suspend fun mergeDuplicate(candidateId: String)
     suspend fun keepBothDuplicate(candidateId: String)
+    /** Defer without resolving it. Remains visible in the pending queue. */
+    suspend fun deferDuplicate(candidateId: String)
     suspend fun updateEntryCategory(entryId: String, categoryId: String, createRulePattern: String? = null)
     suspend fun linkRefundToExpense(refundEntryId: String, originalExpenseId: String)
     suspend fun softDeleteEntry(entryId: String)
+    suspend fun saveCategoryRule(rule: CategoryRule)
+    suspend fun deleteCategoryRule(id: String)
+    suspend fun previewRule(rule: CategoryRule): Int
+    suspend fun applyRuleToHistory(rule: CategoryRule): Int
+    suspend fun saveFixedExpense(item: FixedExpenseItem)
+    suspend fun deleteFixedExpense(id: String)
+    suspend fun setMonthlyBudget(year: Int, month: Int, amountCnyFen: Long?)
     suspend fun exportBackupJson(): String
+    /** Replace local state atomically. Returns the number of active entries restored. */
     suspend fun importBackupJson(json: String): Int
 }
 

@@ -1,0 +1,254 @@
+package com.tanghuang.silentledger.core.database
+
+import androidx.room.Room
+import com.tanghuang.silentledger.core.engine.*
+import com.tanghuang.silentledger.core.model.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.time.Instant
+import java.time.LocalDate
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], manifest = Config.NONE)
+class DbRepositoryTest {
+    private lateinit var db: SilentLedgerDatabase
+    private lateinit var repository: RoomLedgerRepository
+    private var rate = 7_100_000L
+    private val fx = object : FxRateProvider {
+        override fun rateToCnyMicros(currency: CurrencyCode) = rate
+        override fun rateSourceName() = "fixture"
+    }
+    private val capture = ParsedTransactionDraft(
+        type = EntryType.EXPENSE, originalAmountMinor = 2400L, currency = CurrencyCode.CNY,
+        merchant = "幸福面馆", paymentChannel = "银行卡", occurredAtEpochMs = 1_756_110_000_000L,
+        sourceType = SourceType.WECHAT_ACCESSIBILITY, fingerprint = "capture", note = "朋友聚会",
+    )
+    private val bill = capture.copy(
+        sourceType = SourceType.WECHAT_BILL_IMPORT, fingerprint = "csv", externalTradeNo = "order",
+        occurredAtEpochMs = capture.occurredAtEpochMs + 42_000, paymentChannel = "招商银行信用卡(2468)",
+        note = "",
+    )
+    private val ambiguous = bill.copy(merchant = "聚合支付商家")
+    private val refund = bill.copy(
+        type = EntryType.REFUND, originalAmountMinor = 500, externalTradeNo = "refund",
+        relatedExternalTradeNo = "order", fingerprint = "refund1", occurredAtEpochMs = bill.occurredAtEpochMs + 100_000,
+    )
+
+    @Before fun start() {
+        db = Room.inMemoryDatabaseBuilder(RuntimeEnvironment.getApplication(), SilentLedgerDatabase::class.java).build()
+        repository = RoomLedgerRepository(db, fx)
+    }
+    @After fun close() { db.close() }
+
+    private fun exercise(body: suspend RoomLedgerRepository.() -> Unit) = runBlocking {
+        withTimeout(30_000) { repository.body() }
+    }
+
+    @Test fun onePurchaseTwoSourcesNoDoubleCount() = exercise {
+        val id = (ingestDraft(capture) as IngestOutcome.Inserted).entryId
+        assertEquals(IngestOutcome.AttachedToExisting(id), ingestDraft(bill))
+        assertTrue(ingestDraft(bill.copy(fingerprint = "re-export")) is IngestOutcome.Skipped)
+        val e = observeActiveEntries().first().single()
+        assertEquals(2400L, e.amountCnyFen)
+        assertEquals(capture.note, e.note)
+        assertEquals(bill.paymentChannel, e.accountName)
+        assertEquals(2, observeSourcesForEntry(id).first().size)
+    }
+
+    @Test fun concurrentReplaysAreAtomic() = exercise {
+        val outcomes = coroutineScope { List(10) { async(Dispatchers.Default) { ingestDraft(capture) } }.awaitAll() }
+        assertEquals(1, outcomes.count { it is IngestOutcome.Inserted })
+        assertEquals(9, outcomes.count { it is IngestOutcome.Skipped })
+        assertEquals(1, observeActiveEntries().first().size)
+    }
+
+    @Test fun reviewDoesNotCountUntilResolvedAndMergeIsIdempotent() = exercise {
+        ingestDraft(capture)
+        val review = ingestDraft(ambiguous) as IngestOutcome.QueuedDuplicate
+        assertTrue(ingestDraft(ambiguous) is IngestOutcome.Skipped)
+        deferDuplicate(review.candidateId)
+        assertEquals(1, observePendingDuplicates().first().size)
+        assertEquals(1, observeActiveEntries().first().size)
+        mergeDuplicate(review.candidateId)
+        keepBothDuplicate(review.candidateId)
+        assertTrue(observePendingDuplicates().first().isEmpty())
+        assertEquals(2, observeSourcesForEntry(observeActiveEntries().first().single().id).first().size)
+    }
+
+    @Test fun keepBothRemembersPairAcrossRestore() = exercise {
+        ingestDraft(capture)
+        val id = (ingestDraft(ambiguous) as IngestOutcome.QueuedDuplicate).candidateId
+        val pair = observePendingDuplicates().first().single().pairFingerprint
+        keepBothDuplicate(id)
+        val snapshot = exportBackupJson()
+        assertEquals(2, importBackupJson(snapshot))
+        assertTrue(ingestDraft(ambiguous) is IngestOutcome.Skipped)
+        assertEquals(pair, db.ledgerDao().pairs().single().pairFingerprint)
+        assertTrue(observePendingDuplicates().first().isEmpty())
+    }
+
+    @Test fun receiveRefundBeforeOriginalAndRejectOverRefund() = exercise {
+        ingestDrafts(listOf(refund, bill))
+        val expenses = observeActiveEntries().first()
+        val original = expenses.single { it.type == EntryType.EXPENSE }
+        assertEquals(original.id, expenses.single { it.type == EntryType.REFUND }.linkedEntryId)
+        val excess = ingestDraft(refund.copy(
+            originalAmountMinor = 2000, fingerprint = "too-much", externalTradeNo = "r2",
+        )) as IngestOutcome.Inserted
+        assertNull(observeActiveEntries().first().single { it.id == excess.entryId }.linkedEntryId)
+        assertTrue(runCatching { linkRefundToExpense(excess.entryId, original.id) }.isFailure)
+        val backup = exportBackupJson()
+        importBackupJson(backup)
+        assertEquals(backup, exportBackupJson())
+        softDeleteEntry(original.id)
+        assertTrue(observeActiveEntries().first().all { it.linkedEntryId == null })
+        assertTrue(ingestDraft(bill) is IngestOutcome.Skipped)
+    }
+
+    @Test fun separateExportsCanReusePurchaseNumberOnRefund() = exercise {
+        ingestDraft(refund.copy(externalTradeNo = "order", relatedExternalTradeNo = null))
+        val purchase = ingestDraft(bill) as IngestOutcome.Inserted
+        val returned = observeActiveEntries().first().single { it.type == EntryType.REFUND }
+        assertEquals(purchase.entryId, returned.linkedEntryId)
+    }
+
+    @Test fun rulePreviewDoesNotRewriteHistory() = exercise {
+        val id = (ingestDraft(capture) as IngestOutcome.Inserted).entryId
+        ingestDraft(bill)
+        val rule = CategoryRule("rule", "常去餐厅", "面馆", targetCategoryId = "friends")
+        assertEquals(1, previewRule(rule))
+        saveCategoryRule(rule)
+        assertEquals("food", observeActiveEntries().first().single().categoryId)
+        assertEquals(1, applyRuleToHistory(rule))
+        assertEquals("friends", observeActiveEntries().first().single().categoryId)
+        assertEquals(1, previewRule(rule.copy(sourceFilter = SourceType.WECHAT_BILL_IMPORT)))
+        updateEntryCategory(id, "lunch", "幸福面馆")
+        assertEquals(2, observeCategoryRules().first().size)
+    }
+
+    @Test fun pendingFxQuoteIsFrozenAcrossRestore() = exercise {
+        val foreign = capture.copy(currency = CurrencyCode.USD, sourceType = SourceType.BANK_SMS_OVERSEAS)
+        ingestDraft(foreign)
+        val id = (ingestDraft(foreign.copy(fingerprint = "new")) as IngestOutcome.QueuedDuplicate).candidateId
+        val backup = exportBackupJson()
+        rate = 9_000_000L
+        importBackupJson(backup)
+        keepBothDuplicate(id)
+        assertEquals(listOf(17040L, 17040L), observeActiveEntries().first().map { it.amountCnyFen })
+    }
+
+    @Test fun completeRestoreIsDeterministicAndReplacesAllTables() = exercise {
+        val empty = exportBackupJson()
+        ingestDrafts(listOf(capture, ambiguous))
+        saveFixedExpense(FixedExpenseItem("rent", "房租", 145000L, 31, "home", "公寓"))
+        saveCategoryRule(CategoryRule("r1", "面馆", "面馆", targetCategoryId = "food"))
+        setMonthlyBudget(2026, 12, 250000)
+        val snapshot = exportBackupJson()
+        assertEquals(0, importBackupJson(empty))
+        assertNull(observeMonthlyBudget(2026, 12).first())
+        assertEquals(1, importBackupJson(snapshot))
+        assertEquals(250000L, observeMonthlyBudget(2026, 12).first())
+        assertEquals("rent", observeFixedExpenses().first().single().id)
+        assertEquals("r1", observeCategoryRules().first().single().id)
+        assertEquals(1, observePendingDuplicates().first().size)
+        assertEquals(snapshot, exportBackupJson())
+        deleteCategoryRule("r1")
+        deleteFixedExpense("rent")
+        setMonthlyBudget(2026, 12, null)
+        assertTrue(observeCategoryRules().first().isEmpty())
+        assertTrue(observeFixedExpenses().first().isEmpty())
+        assertNull(observeMonthlyBudget(2026, 12).first())
+    }
+
+    @Test fun invalidRestoreLeavesLedgerUnchanged() = exercise {
+        ingestDraft(capture)
+        val baseline = exportBackupJson()
+        listOf("{", "{}", baseline.dropLast(1), baseline.replace("\"version\":1", "\"version\":7"),
+            baseline.replace("\"entryId\":\"", "\"entryId\":\"missing-"),
+            baseline.replace("\"amountCnyFen\":2400", "\"amountCnyFen\":0"),
+        ).forEach {
+            assertNotEquals(baseline, it)
+            assertTrue(runCatching { importBackupJson(it) }.isFailure)
+            assertEquals(baseline, exportBackupJson())
+        }
+    }
+
+    @Test fun failingBatchRollsBackPriorRows() = exercise {
+        val bad = bill.copy(originalAmountMinor = -1)
+        assertTrue(runCatching { ingestDrafts(listOf(capture, bad)) }.isFailure)
+        assertTrue(observeActiveEntries().first().isEmpty())
+        assertTrue(ingestDraft(capture) is IngestOutcome.Inserted)
+    }
+
+    @Test fun screenThenNewestFirstCsvAndPartialRefundAcrossMonths() = exercise {
+        val session = AccessibilitySessionDebouncer()
+        val timestamp = Instant.parse("2026-02-28T15:58:00Z").toEpochMilli()
+        val snapshot = ScreenSnapshot(
+            packageName = "com.tencent.mm", capturedAtEpochMs = timestamp,
+            nodes = listOf("支付成功", "实付金额", "¥24.00", "已优惠 ¥5.00", "商户：幸福面馆", "完成")
+                .map { UiNodeSnapshot(text = it) },
+        )
+        assertNull(session.offer(snapshot))
+        val draft = requireNotNull(session.offer(snapshot.copy(capturedAtEpochMs = timestamp + 300)))
+        val id = (ingestDraft(draft) as IngestOutcome.Inserted).entryId
+        val csv = """
+            微信支付账单明细
+            交易时间,交易类型,交易对方,商品,收/支,金额(元),支付方式,当前状态,交易单号,商户单号,备注
+            2026-03-03 18:01:05,商户消费-退款,幸福面馆,退款,收入,5.00,银行卡,退款成功,R01,M01,/
+            2026-02-28 23:58:42,商户消费,幸福面馆,晚餐,支出,24.00,招商银行信用卡(2468),已部分退款,P01,M01,/
+        """.trimIndent()
+        val parsed = CompositeBillCsvParser().parse(csv.toByteArray())
+        assertTrue(parsed.warnings.isEmpty())
+        val results = ingestDrafts(parsed.drafts)
+        assertEquals(IngestOutcome.AttachedToExisting(id), results.last())
+        assertTrue(ingestDrafts(parsed.drafts).all { it is IngestOutcome.Skipped })
+        val all = observeActiveEntries().first()
+        assertEquals(2, all.size)
+        assertEquals(2, observeSourcesForEntry(id).first().size)
+        val engine = LedgerAnalyticsEngine()
+        val feb = engine.monthly(all, 2026, 2, 5000L, today = LocalDate.of(2026, 2, 28))
+        val mar = engine.monthly(all, 2026, 3)
+        assertEquals(1900L, feb.netExpenseCnyFen)
+        assertEquals(2400L, feb.cashOutflowCnyFen)
+        assertEquals(3100L, feb.safeBudget!!.dailyAvailableCnyFen)
+        assertEquals(500L, mar.cashInflowCnyFen)
+        assertEquals(0L, mar.totalIncomeCnyFen)
+        assertEquals(0, mar.unlinkedRefundCount)
+    }
+
+    @Test fun smsSettlementSurvivesBackupEvenAfterProviderChange() = exercise {
+        val body = "您在日本消费¥12,800，折合人民币613.29元。"
+        val sms = requireNotNull(DefaultOverseasSmsParser().parse("95566", body, capture.occurredAtEpochMs))
+        ingestDraft(sms)
+        val json = exportBackupJson()
+        assertFalse(json.contains(body))
+        rate = 40000L
+        importBackupJson(json)
+        val e = observeActiveEntries().first().single()
+        assertEquals(61329L, e.amountCnyFen)
+        assertEquals(12800L, e.originalAmountMinor)
+        assertEquals("explicit-cny", e.fxRateSource)
+        assertTrue(ingestDraft(sms) is IngestOutcome.Skipped)
+    }
+
+    @Test fun snapshotWithDeletedEntryAndPendingPairRestoresReviewActions() = exercise {
+        val deleted = (ingestDraft(capture.copy(originalAmountMinor = 1234, fingerprint = "old")) as IngestOutcome.Inserted)
+        softDeleteEntry(deleted.entryId)
+        ingestDrafts(listOf(capture, ambiguous))
+        val pending = observePendingDuplicates().first().single()
+        assertTrue(runCatching { softDeleteEntry(pending.existingEntryId) }.isFailure)
+        val json = exportBackupJson()
+        assertEquals(1, importBackupJson(json))
+        assertTrue(ingestDraft(capture.copy(originalAmountMinor = 1234, fingerprint = "old")) is IngestOutcome.Skipped)
+        keepBothDuplicate(pending.id)
+        assertEquals(2, observeActiveEntries().first().size)
+    }
+}

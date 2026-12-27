@@ -73,6 +73,11 @@ data class EntrySource(
     val fingerprint: String,
     val rawSnippet: String = "",
     val confidence: Float = 1.0f,
+    val merchantOrderNo: String? = null,
+    val relatedExternalTradeNo: String? = null,
+    val createdAtEpochMs: Long = rawTimestampEpochMs,
+    val updatedAtEpochMs: Long = createdAtEpochMs,
+    val deletedAtEpochMs: Long? = null,
 )
 
 @Serializable
@@ -91,6 +96,7 @@ data class ParsedTransactionDraft(
     val rawSnippet: String = "",
     val note: String = "",
     val confidence: Float = 1.0f,
+    val merchantOrderNo: String? = null,
 )
 
 @Serializable
@@ -103,6 +109,9 @@ data class DuplicateCandidate(
     val pairFingerprint: String,
     val status: ReviewStatus = ReviewStatus.PENDING,
     val createdAtEpochMs: Long,
+    val updatedAtEpochMs: Long = createdAtEpochMs,
+    val deletedAtEpochMs: Long? = null,
+    val pendingFx: FxConversionResult? = null,
 )
 
 @Serializable
@@ -121,6 +130,9 @@ data class CategoryRule(
     val targetNote: String? = null,
     val priority: Int = 100,
     val enabled: Boolean = true,
+    val createdAtEpochMs: Long = 0,
+    val updatedAtEpochMs: Long = createdAtEpochMs,
+    val deletedAtEpochMs: Long? = null,
 )
 
 @Serializable
@@ -132,6 +144,9 @@ data class FixedExpenseItem(
     val categoryId: String,
     val matchMerchantKeyword: String? = null,
     val enabled: Boolean = true,
+    val createdAtEpochMs: Long = 0,
+    val updatedAtEpochMs: Long = createdAtEpochMs,
+    val deletedAtEpochMs: Long? = null,
 )
 
 @Serializable

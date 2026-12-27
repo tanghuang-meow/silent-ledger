@@ -55,10 +55,14 @@ data class Money(
     }
 
     companion object {
+        private val DECIMAL = Regex("""(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?""")
+
         fun fromDecimalString(raw: String, currency: CurrencyCode = CurrencyCode.CNY): Money {
-            val cleaned = raw.trim().replace(",", "")
+            val decimal = raw.trim()
+            require(decimal.length in 1..64 && DECIMAL.matches(decimal)) { "Invalid decimal amount" }
+            val cleaned = decimal.replace(",", "")
             val parsed = BigDecimal(cleaned)
-            require(parsed >= BigDecimal.ZERO) { "Amount string must be non-negative: $raw" }
+            require(parsed.stripTrailingZeros().scale() <= currency.minorUnitDigits) { "Fractional minor unit" }
             val scaled = parsed
                 .movePointRight(currency.minorUnitDigits)
                 .setScale(0, RoundingMode.HALF_UP)
@@ -90,6 +94,7 @@ object FxConverter {
                 rateSource = "native-cny",
             )
         }
+        require(rateToCnyMicros > 0 && rateSource.isNotBlank()) { "Invalid FX quote" }
         val majorAmount = BigDecimal(money.amountMinor).movePointLeft(money.currency.minorUnitDigits)
         val rate = BigDecimal(rateToCnyMicros).divide(MICROS, 8, RoundingMode.HALF_UP)
         val cnyFen = majorAmount
