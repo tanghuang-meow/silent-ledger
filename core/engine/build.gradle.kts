@@ -11,6 +11,8 @@ dependencies {
     api(project(":core:model"))
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.serialization.json)
+    // Rules originate in user input and offline backups. Avoid backtracking regexes.
+    implementation("com.google.re2j:re2j:1.8")
 
     testImplementation(platform(libs.junit5.bom))
     testImplementation(libs.junit5.jupiter)

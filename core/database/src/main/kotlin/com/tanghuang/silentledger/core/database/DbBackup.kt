@@ -1,0 +1,141 @@
+package com.tanghuang.silentledger.core.database
+
+import com.tanghuang.silentledger.core.engine.DefaultCategoryRuleEngine
+import com.tanghuang.silentledger.core.model.*
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.time.YearMonth
+
+internal fun FixedExpenseItem.validate() {
+    require(id.isNotBlank() && title.isNotBlank() && categoryId.isNotBlank())
+    require(dueDayOfMonth in 1..31 && amountCnyFen > 0)
+}
+
+private const val FORMAT_VERSION = 1
+private val codec = Json { encodeDefaults = true }
+
+/** A backup is a complete replacement, never a best-effort merge. No network or file access. */
+@Serializable
+internal data class LedgerBackup(
+    val version: Int,
+    val entries: List<LedgerEntry>,
+    val sources: List<EntrySource>,
+    val reviews: List<DuplicateCandidate>,
+    val rules: List<CategoryRule>,
+    val fixedExpenses: List<FixedExpenseItem>,
+    val keptBoth: List<KeptPairRow>,
+    val budgets: List<BudgetRow>,
+) {
+    fun encode(): String = codec.encodeToString(this)
+
+    companion object {
+        suspend fun snapshot(dao: LedgerDao) = LedgerBackup(
+            FORMAT_VERSION, dao.entries().map { it.entry }, dao.sources().map { it.source },
+            dao.reviews().map { it.review }, dao.rules().map { it.rule }, dao.fixed().map { it.item },
+            dao.pairs(), dao.budgets(),
+        )
+
+        fun decode(json: String): LedgerBackup {
+            val snapshot = try {
+                codec.decodeFromString<LedgerBackup>(json)
+            } catch (_: IllegalArgumentException) {
+                throw IllegalArgumentException("备份格式不完整或损坏")
+            }
+            require(snapshot.version == FORMAT_VERSION) { "不支持该版本的账本备份" }
+            snapshot.validate()
+            return snapshot
+        }
+    }
+
+    private fun validate() {
+        fun <T> List<T>.unique(key: (T) -> String) {
+            val seen = HashSet<String>()
+            for (v in this) {
+                val id = key(v)
+                require(id.isNotBlank() && seen.add(id)) { "备份主键缺失或重复" }
+            }
+        }
+        entries.unique { it.id }
+        sources.unique { it.id }
+        reviews.unique { it.id }
+        reviews.unique { it.pairFingerprint }
+        rules.unique { it.id }
+        fixedExpenses.unique { it.id }
+        keptBoth.unique { it.pairFingerprint }
+        budgets.unique { it.id }
+
+        val byId = entries.associateBy { it.id }
+        val seenSources = mutableSetOf<String>()
+        val keys = mutableSetOf<String>()
+        val trades = mutableSetOf<String>()
+        for (s in sources) {
+            val owner = requireNotNull(byId[s.entryId]) { "来源缺少所属账单" }
+            require(s.fingerprint.isNotBlank() && keys.add(s.fingerprint) && s.confidence in 0f..1f)
+            require(s.rawTimestampEpochMs in 0..253402300799999L)
+            SourceRow.forEntry(s, owner.type).tradeKey?.let { require(trades.add(it)) }
+            if (s.deletedAtEpochMs == null) seenSources.add(s.entryId)
+        }
+        val remaining = mutableMapOf<String, Long>()
+        for (e in entries) {
+            require(e.merchant.isNotBlank() && e.categoryId.isNotBlank() && e.occurredAtEpochMs in 0..253402300799999L)
+            require(e.originalAmountMinor > 0 && e.amountCnyFen >= 0 && e.fxRateToCnyMicros > 0)
+            require(e.fxRateSource.isNotBlank() && e.reimbursableCnyFen >= 0)
+            if (e.currency == CurrencyCode.CNY) {
+                require(e.amountCnyFen == e.originalAmountMinor && e.fxRateToCnyMicros == 1_000_000L)
+            }
+            require(e.deletedAtEpochMs != null || e.id in seenSources) { "账单没有有效来源" }
+            if (e.linkedEntryId != null) {
+                val purchase = requireNotNull(byId[e.linkedEntryId])
+                require(e.type == EntryType.REFUND && purchase.type == EntryType.EXPENSE && e.currency == purchase.currency)
+                if (e.deletedAtEpochMs == null) {
+                    require(purchase.deletedAtEpochMs == null)
+                    val unrefunded = remaining[purchase.id] ?: purchase.originalAmountMinor
+                    require(unrefunded >= e.originalAmountMinor)
+                    remaining[purchase.id] = unrefunded - e.originalAmountMinor
+                }
+            }
+        }
+        val kept = keptBoth.mapTo(mutableSetOf()) { it.pairFingerprint }
+        for (review in reviews) {
+            val e = requireNotNull(byId[review.existingEntryId])
+            val d = review.incomingDraft.checked()
+            require(e.currency == d.currency && e.originalAmountMinor == d.originalAmountMinor && e.type == d.type)
+            require(review.score in 0..100 && review.reasons.isNotEmpty())
+            if (review.status == ReviewStatus.KEPT_BOTH) require(review.pairFingerprint in kept)
+            if (review.status == ReviewStatus.PENDING && review.deletedAtEpochMs == null) {
+                require(review.pairFingerprint !in kept && e.deletedAtEpochMs == null && keys.add(d.fingerprint))
+                ReviewRow(review).tradeKey?.let { require(trades.add(it)) }
+                val quote = requireNotNull(review.pendingFx)
+                require(quote.rateToCnyMicros > 0 && quote.rateSource.isNotBlank() && quote.amountCnyFen >= 0)
+                if (d.currency == CurrencyCode.CNY) {
+                    require(quote.amountCnyFen == d.originalAmountMinor && quote.rateToCnyMicros == 1_000_000L)
+                }
+            }
+        }
+        val engine = DefaultCategoryRuleEngine()
+        rules.forEach { engine.validate(it) }
+        fixedExpenses.forEach { it.validate() }
+        budgets.forEach { require(it.amountCnyFen >= 0 && YearMonth.parse(it.id).toString() == it.id) }
+    }
+
+    /** Caller owns the transaction. Inserts abort on conflict, rolling the entire operation back. */
+    suspend fun restore(dao: LedgerDao): Int {
+        dao.clearReviews()
+        dao.clearSources()
+        dao.clearEntries()
+        dao.clearRules()
+        dao.clearFixed()
+        dao.clearBudgets()
+        dao.clearPairs()
+        val types = entries.associate { it.id to it.type }
+        entries.forEach { dao.insertEntry(EntryRow(it)) }
+        sources.forEach { dao.insertSource(SourceRow.forEntry(it, types.getValue(it.entryId))) }
+        reviews.forEach { dao.insertReview(ReviewRow(it)) }
+        rules.forEach { dao.saveRule(RuleRow(it)) }
+        fixedExpenses.forEach { dao.saveFixed(FixedRow(it)) }
+        budgets.forEach { dao.saveBudget(it) }
+        keptBoth.forEach { dao.remember(it) }
+        return entries.count { it.deletedAtEpochMs == null }
+    }
+}
