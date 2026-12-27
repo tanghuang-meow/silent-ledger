@@ -13,10 +13,11 @@ val alerts = DefaultOverseasSmsParser()
 val statements = CompositeBillStatementParser()
 ```
 
-- 仅在用户开启服务后传入下表支持的 `ScreenSnapshot`。按采集顺序调用 `payments.offer(snapshot)`，两次有效采样一致可以出单。若只有一帧，延迟 `payments.settleMs`（默认 500 ms）后调用 `payments.flush(System.currentTimeMillis())`，最长缓冲 2 秒。有新帧时取消旧定时任务。零元、缺商户、缺金额、页面含历史账单标记等情形返回 null。离开页面取消定时任务，勿逐帧 reset，否则会清除 45 秒冷却记录。
+- 仅在用户开启服务后传入下表支持的 `ScreenSnapshot`。按采集顺序调用 `payments.offer(snapshot)`。两次有效采样一致可以出单，使用平台默认名时先留出时间等商户信息出现。若只有一帧，延迟 `payments.settleMs`（默认 500 ms）后调用 `payments.flush(System.currentTimeMillis())`，最长缓冲 2 秒。新支付帧到达时更新定时任务，避免系统窗口事件打断付款结果。勿逐帧 reset，否则会清除 45 秒冷却记录。
 - 已获用户授权的短信，先按消息拼接分段，用 `alerts.parse(sender, body, timestampMillis)`。同一条短信重试沿用原始时间戳。解析返回 null 即忽略，勿持久化或记录原短信、屏幕树、验证码。银行名称与服务号只作为格式线索。
 - 用 `statements.parse(bytes, fileName)` 识别微信、支付宝 CSV 和 XLSX。选择器同时接受 `text/csv` 和 `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`。应用层读取数据时限制为 8 MiB，解析器按文件头分流，旧的 `CompositeBillCsvParser` 仍可单独使用。两种格式共用交易指纹、退款关联和单号清洗逻辑。向用户显示 `warnings` 和 `skippedRows`。只有退款状态、没有独立退款明细时保留原支出并提示核对。
 - CSV 支持 UTF-8、UTF-8 BOM、GBK 和 GB18030。日期与时间可用制表符或连续空白分隔。引号内可换行，末尾未闭合时保留之前的完整记录并提示跳过残段。列数不符的行单独跳过，其他引号结构错误拒收整份文件。
+- 支付宝支出中，待发货、等待卖家发货、待收货、等待确认收货等状态按已实付处理。等待买家付款、交易关闭、货到付款、失败等状态仍跳过。确认收货后再次导入相同交易单号不会新增支出。后续独立退款行能按原单号冲减支出。
 - XLSX 读取 `xl/worksheets/sheet1.xml`，支持 UTF-8 XML、共享及内联文本、日期样式、1900 和 1904 日期系统，时间按 UTC+8 解释。公式行跳过并告警。拒绝 DTD、外部实体、异常路径、超限 ZIP 和损坏的 XML。每次扫描累计解压上限为 64 MiB，最多 256 个成员。两种格式最多 5 万行，XLSX 含表头与说明行。请直接选择原始导出文件，避免编辑器将长单号保存为舍入后的数值。
 - 解析成功后调用 `repository.ingestDraft(draft)` 或 `repository.ingestDrafts(result.drafts)`。批量结果与输入顺序一致。四种结果为 Inserted、AttachedToExisting、QueuedDuplicate 和 Skipped。重复导入和等待复核中的来源均不重复入账。手工新建用独立 UUID 做 fingerprint，重试复用该值。
 - 需要自定义离线汇率时，传入 `RoomLedgerRepository.create(context, rates)`，实现 `FxRateProvider`。短信给出的人民币值优先。默认值为内置估算汇率，界面可按 `fxRateSource == "builtin-estimate"` 标注估算。待复核的汇率也按首次接收时保存。没有在线汇率服务。
@@ -32,6 +33,25 @@ val statements = CompositeBillStatementParser()
 | 抖音 | `com.ss.android.ugc.aweme` | `DOUYIN_ACCESSIBILITY` |
 
 `CompositeAccessibilityParser` 统一路由。商户页明确标注微信或支付宝付款时跳过。否则，一条钱包采集和一条商户采集的人民币支出金额完全一致且时间差不超过 90 秒时，自动配对一次。多个候选优先选择时间最近的未配对记录。保留商户名、商品备注和钱包付款方式，官方账单可根据钱包原始商户继续补单号。不同消费在窗口内恰好同额仍有误合并风险。两个钱包之间、两个商户应用之间以及账单文件均不使用这条 90 秒规则。
+
+### 快捷收银台与商户补全
+
+微信和支付宝的实时消费回执可以没有“完成”按钮。美团及外卖支持购买成功、支付完成、出券成功和已支付等回执，识别极速支付及银行卡。商户应用会先排除推荐区，再检查回执中的历史、失败和外部钱包标记。标题下独立的“查看订单详情”属于跳转操作。单独的“已支付”状态和金额仍需付款方式、明确实付标签或结果按钮佐证，避免抓取历史列表。
+
+有唯一明确的正实付金额时，依次使用商户标签、商品标签和靠近标题或金额的可用文本。缺少可信名称的消费用 `SourceType.fallbackMerchant()` 返回的平台名。多个明确商户互相冲突、金额冲突、零元和历史页仍会跳过。相邻帧从平台名变为真实商户时，去抖器会避免重复出单。
+
+钱包默认名与同平台官方账单的人民币支出金额相同、原始时间相差不超过 120 秒、卡尾号无冲突且候选唯一时，可合并来源并补全商户。已有真实商户名或手动分类会保留。整份文件请一次传给 `ingestDrafts`，以便在关联前检查同批多笔同额候选，存在歧义时交给用户复核。
+
+### 可选单帧诊断
+
+`com.tanghuang.silentledger.core.engine.AccessibilityParseDiagnostics` 是无状态 Kotlin 对象，使用与正式解析相同的判断。输入最多 2048 个节点、单段文本最多 4096 个字符、总文本最多 256 Ki 个字符，超限会返回诊断原因。
+
+```kotlin
+val result: ParseDiagnostic = AccessibilityParseDiagnostics.diagnose(snapshot)
+val safeSummary = result.toString()
+```
+
+`draft` 是当前帧的可空草稿。请保持 `offer` 和 `flush` 为实际入账入口，避免诊断重复写入。单帧命中不代表去抖或落库成功。只在用户开启诊断后临时使用，关闭后清空。可复制的摘要仅含固定中文 `reason`、白名单标题 `extractedHeading` 和 `nodeCount`。草稿、`extractedAmountFen` 和 `extractedMerchant` 含个人数据，勿放入复制文本、日志或文件。无障碍快照不应持久化。
 
 ## 隔离与恢复
 

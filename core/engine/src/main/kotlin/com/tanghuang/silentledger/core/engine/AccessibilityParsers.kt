@@ -15,129 +15,108 @@ private const val MEITUAN = "com.sankuai.meituan"
 private const val TAKEOUT = "com.sankuai.meituan.takeoutnew"
 private const val DOUYIN = "com.ss.android.ugc.aweme"
 
+/** Used only for expenses with a definite receipt and no trustworthy counterparty. */
+fun SourceType.fallbackMerchant(): String? = when (this) {
+    SourceType.WECHAT_ACCESSIBILITY -> "微信消费"
+    SourceType.ALIPAY_ACCESSIBILITY -> "支付宝消费"
+    SourceType.JD_ACCESSIBILITY -> "京东消费"
+    SourceType.MEITUAN_ACCESSIBILITY -> "美团消费"
+    SourceType.DOUYIN_ACCESSIBILITY -> "抖音消费"
+    else -> null
+}
+
+private fun ScreenSnapshot.source(): SourceType? = when (packageName) {
+    WECHAT -> SourceType.WECHAT_ACCESSIBILITY
+    ALIPAY -> SourceType.ALIPAY_ACCESSIBILITY
+    JD -> SourceType.JD_ACCESSIBILITY
+    MEITUAN, TAKEOUT -> SourceType.MEITUAN_ACCESSIBILITY
+    DOUYIN -> SourceType.DOUYIN_ACCESSIBILITY
+    else -> null
+}
+
+private fun ScreenSnapshot.parseFor(expected: SourceType): ParsedTransactionDraft? =
+    if (source() == expected) diagnoseReceipt().draft else null
+
 class WeChatAccessibilityParser : AccessibilityScreenParser {
     override fun parse(snapshot: ScreenSnapshot): ParsedTransactionDraft? =
-        if (snapshot.packageName == WECHAT) snapshot.readResult(SourceType.WECHAT_ACCESSIBILITY) else null
+        snapshot.parseFor(SourceType.WECHAT_ACCESSIBILITY)
 }
 
 class AlipayAccessibilityParser : AccessibilityScreenParser {
     override fun parse(snapshot: ScreenSnapshot): ParsedTransactionDraft? =
-        if (snapshot.packageName == ALIPAY) snapshot.readResult(SourceType.ALIPAY_ACCESSIBILITY) else null
+        snapshot.parseFor(SourceType.ALIPAY_ACCESSIBILITY)
 }
 
 class JdAccessibilityParser : AccessibilityScreenParser {
     override fun parse(snapshot: ScreenSnapshot): ParsedTransactionDraft? =
-        if (snapshot.packageName == JD) snapshot.readMerchantPayment(SourceType.JD_ACCESSIBILITY) else null
+        snapshot.parseFor(SourceType.JD_ACCESSIBILITY)
 }
 
 class MeituanAccessibilityParser : AccessibilityScreenParser {
-    override fun parse(snapshot: ScreenSnapshot): ParsedTransactionDraft? = when (snapshot.packageName) {
-        MEITUAN, TAKEOUT -> snapshot.readMerchantPayment(SourceType.MEITUAN_ACCESSIBILITY)
-        else -> null
-    }
+    override fun parse(snapshot: ScreenSnapshot): ParsedTransactionDraft? =
+        snapshot.parseFor(SourceType.MEITUAN_ACCESSIBILITY)
 }
 
 class DouyinAccessibilityParser : AccessibilityScreenParser {
     override fun parse(snapshot: ScreenSnapshot): ParsedTransactionDraft? =
-        if (snapshot.packageName == DOUYIN) snapshot.readMerchantPayment(SourceType.DOUYIN_ACCESSIBILITY) else null
+        snapshot.parseFor(SourceType.DOUYIN_ACCESSIBILITY)
 }
 
 class CompositeAccessibilityParser : AccessibilityScreenParser {
-    private val weChat = WeChatAccessibilityParser()
-    private val alipay = AlipayAccessibilityParser()
-    private val jd = JdAccessibilityParser()
-    private val meituan = MeituanAccessibilityParser()
-    private val douyin = DouyinAccessibilityParser()
-
-    override fun parse(snapshot: ScreenSnapshot): ParsedTransactionDraft? = when (snapshot.packageName) {
-        WECHAT -> weChat.parse(snapshot)
-        ALIPAY -> alipay.parse(snapshot)
-        JD -> jd.parse(snapshot)
-        MEITUAN, TAKEOUT -> meituan.parse(snapshot)
-        DOUYIN -> douyin.parse(snapshot)
-        else -> null
-    }
+    override fun parse(snapshot: ScreenSnapshot): ParsedTransactionDraft? = snapshot.diagnoseReceipt().draft
 }
 
-// A package match alone is insufficient. History, messages and pending/failed transactions
-// always veto the entire frame, even when the page also contains an old success heading.
 private val excludedWindow = Regex(
     "(?:Bill|Trade|Order|Transaction|Transfer)Detail|ChattingUI|ConversationActivity|BillList",
     RegexOption.IGNORE_CASE,
 )
-private val excludedText = Regex(
-    "账单详情|查看账单|历史账单|账单记录|交易详情|订单详情|转账详情|交易记录|收支明细|" +
-        "交易单号|交易订单号|商户单号|商户订单号|商家订单号|对此(?:订单|交易|账单)有疑问|电子凭证|" +
-        "(?:支付|付款|交易|退款|转账|收款)(?:已取消|失败|处理中|被拒|关闭)|未支付|待付款|等待付款|" +
-        "支付中(?!国)|付款中(?!国)|退款中(?!国)|转账中(?!国)|等待收款|余额不足|支付密码|验证码",
+private val history = Regex(
+    "账单详情|查看账单|历史账单|账单记录|交易详情|订单详情|转账详情|交易记录|收支明细|我的订单|订单列表|历史订单|全部订单|订单记录|" +
+        "交易单号|交易订单号|商户单号|商户订单号|商家订单号|对此(?:订单|交易|账单)有疑问|电子凭证",
 )
-private val completion = Regex("""完成(?:\(?(?:按钮|\d+s)\)?)?""")
+private val unsafeState = Regex(
+    "(?:支付|付款|交易|退款|转账|收款|购买|出券)(?:已取消|失败|处理中|被拒|关闭)|未支付|未完成|待付款|等待付款|" +
+        "支付中(?!国)|付款中(?!国)|退款中(?!国)|转账中(?!国)|等待收款|余额不足|支付密码|验证码|" +
+        "待支付|去支付|去付款|立即支付|支付超时|取消订单|货到付款|等待支付|未付款|下单失败|已取消|未扣款",
+)
+private val completion = Regex("""(?:完成|我?知道了|返回(?:商家|美团|京东|抖音|商户|应用))(?:\(?(?:按钮|\d+s)\)?)?""")
 private val outcomes = mapOf(
     EntryType.EXPENSE to Regex("^(?:微信|支付宝)?(?:支付|付款)成功"),
     EntryType.REFUND to Regex("^(?:退款成功|退款已?到账|退款已退回|退钱成功)"),
     EntryType.INCOME to Regex("^(?:收款成功|收钱成功|收款已?到账|已收款)"),
     EntryType.TRANSFER to Regex("^(?:转账|提现|转入|转出|还款|充值)成功"),
 )
-private val headingSuffix = Regex("""^(?:$|标题$|[:¥+\-\d]|人民币|CNY)""")
+private val headingSuffix = Regex("""^(?:$|标题$|[:¥+\-\d]|人民币|CNY|实付|实际支付)""")
 private val spaces = Regex("""[\s\p{Z}]+""")
 private val invisible = Regex("""\p{Cf}""")
 // A content description may announce several fields together. Keep thousands separators.
-private val separator = Regex("""[\n\r\t;|、。]|(?<!\d),|,(?!\d)|\s+(?=完成$|(?:商户|商家|收款方|付款方|付款方式|支付方式|实付金额|实付|店铺|门店|商品名称|商品名|商品):)""")
+private val separator = Regex(
+    """[\n\r\t;|、。]|(?<!\d),|,(?!\d)|\s+(?=(?:完成|我?知道了|返回(?:商家|美团|京东|抖音|商户|应用)|去使用|查看券码)$|""" +
+        """(?:商户|商家|收款方|付款方|付款方式|支付方式|实付金额|实付|店铺|门店|商品名称|商品名|商品):)""",
+)
 
 private data class Line(val text: String, val clickable: Boolean) {
     val key = text.replace(" ", "").trim(':')
 }
 
-private fun ScreenSnapshot.lines(): List<Line> {
+private fun ScreenSnapshot.lines(): List<Line>? {
     // Reject oversized snapshots rather than silently dropping a potential history marker.
-    if (nodes.size > 512) return emptyList()
+    if (nodes.size > 2_048) return null
     val result = mutableListOf<Line>()
+    var totalChars = 0
     for (node in nodes) {
         for (raw in listOfNotNull(node.text, node.contentDescription).distinct()) {
-            if (raw.length > 1_024) return emptyList()
+            totalChars += raw.length
+            if (raw.length > 4_096 || totalChars > 256 * 1024) return null
             val text = Normalizer.normalize(raw, Normalizer.Form.NFKC).replace(invisible, "")
             for (segment in text.split(separator)) {
                 val line = Line(segment.trim().replace(spaces, " "), node.isClickable)
                 if (line.key.isNotEmpty() && result.lastOrNull()?.key != line.key) result += line
-                if (result.size > 1_024) return emptyList()
+                if (result.size > 4_096) return null
             }
         }
     }
     return result
-}
-
-private fun ScreenSnapshot.readResult(source: SourceType): ParsedTransactionDraft? {
-    if (capturedAtEpochMs < 0 || excludedWindow.containsMatchIn(windowClassName.orEmpty())) return null
-    val lines = lines()
-    if (lines.none { completion.matches(it.key) }) return null
-    if (excludedText.containsMatchIn(lines.joinToString("") { it.key })) return null
-
-    val headings = lines.mapNotNull { line ->
-        outcomes.firstNotNullOfOrNull { (type, pattern) ->
-            val heading = pattern.find(line.key)?.value ?: return@firstNotNullOfOrNull null
-            if (headingSuffix.containsMatchIn(line.key.removePrefix(heading))) type to heading else null
-        }
-    }
-    val type = headings.map { it.first }.distinct().singleOrNull() ?: return null
-    val heading = headings.first().second
-    val amount = lines.paidAmount(heading) ?: return null
-    val merchant = lines.counterparty(heading) ?: return null
-
-    return ParsedTransactionDraft(
-        type = type,
-        originalAmountMinor = amount,
-        currency = CurrencyCode.CNY,
-        explicitCnyFen = amount,
-        merchant = merchant,
-        paymentChannel = lines.paymentMethod(),
-        occurredAtEpochMs = capturedAtEpochMs,
-        sourceType = source,
-        fingerprint = stableFingerprint(
-            source.name, type.name, amount.toString(), normalizeName(merchant), capturedAtEpochMs.toString(),
-        ),
-        // Do not serialize the node tree, unrelated text, or the payer's card number.
-        rawSnippet = redactedSnippet("$heading " + Money(amount).toDisplayString()),
-    )
 }
 
 private val shoppingWindow = Regex(
@@ -145,18 +124,20 @@ private val shoppingWindow = Regex(
     RegexOption.IGNORE_CASE,
 )
 private val shoppingVeto = Regex(
-    "我的订单|订单列表|历史订单|全部订单|订单记录|商品详情|商品评价|购物车|直播间|直播中|直播价|立即购买|加入购物袋|" +
-        "待支付|去支付|去付款|立即支付|支付超时|取消订单|货到付款|等待支付|未付款|下单失败|已取消|退款成功|退款到账",
+    "商品详情|商品评价|购物车|直播间|直播中|直播价|立即购买|加入购物袋|立即抢购|退款成功|退款到账",
 )
 private val shopHeadings = mapOf(
     SourceType.JD_ACCESSIBILITY to Regex("^(?:订单支付成功|京东支付成功|支付成功|付款成功)"),
-    SourceType.MEITUAN_ACCESSIBILITY to Regex("^(?:支付成功|美团支付成功|付款成功|下单成功)"),
+    SourceType.MEITUAN_ACCESSIBILITY to Regex("^(?:支付成功|美团支付成功|付款成功|购买成功|支付完成|出券成功|已支付|下单成功)"),
     SourceType.DOUYIN_ACCESSIBILITY to Regex("^(?:支付成功|抖音支付成功|付款成功)"),
 )
-private val resultActions = Regex("""(?:查看订单|返回首页|返回商家|返回店铺|继续购物|查看配送进度|返回商城|查看团购券)(?:按钮)?""")
-private val retailerMethod = Regex("京东支付|京东白条|白条|美团支付|美团月付|抖音支付|抖音月付|月付|云闪付|银行卡支付")
-private val retailerPrefix = Regex("""^(?:京东支付|美团支付|抖音支付|云闪付)[:·/—-]*""")
-private const val WALLET_WRAPPER = """(?:(?:京东支付|美团支付|抖音支付|第三方支付|第三方平台)[(:·/—-]*)?"""
+private val orderLink = Regex("""查看(?:订单详情|我的订单)(?:按钮|[>›])?""")
+private val resultActions = Regex(
+    "(?:查看订单|返回首页|返回商家|返回店铺|继续购物|查看配送进度|返回商城|查看团购券|去使用|立即使用|查看券码|去核销|查看团购)(?:按钮)?",
+)
+private val retailerMethod = Regex("京东支付|京东白条|白条|美团支付|美团月付|抖音支付|抖音月付|月付|云闪付|银行卡支付|极速支付|美团极速支付|银行卡极速支付")
+private val retailerPrefix = Regex("""^(?:京东支付|美团极速支付|银行卡极速支付|极速支付|美团支付|抖音支付|云闪付)[:·/—-]*""")
+private const val WALLET_WRAPPER = """(?:(?:京东支付|美团极速支付|银行卡极速支付|极速支付|美团支付|抖音支付|第三方支付|第三方平台)[(:·/—-]*)?"""
 private val externalWallet = Regex(
     """^$WALLET_WRAPPER(?:微信(?:支付|钱包)?|支付宝(?:支付)?|WeChatPay|Alipay)(?:$|[():·/—-]|余额|零钱|花呗|信用卡|银行卡|储蓄卡)""",
     RegexOption.IGNORE_CASE,
@@ -165,68 +146,90 @@ private val explicitWallet = Regex(
     """(?:支付方式|付款方式|支付渠道|付款渠道|支付工具|扣款方式|扣款账户|付款账户|使用|通过):?$WALLET_WRAPPER(?:微信|支付宝|WeChatPay|Alipay)""",
     RegexOption.IGNORE_CASE,
 )
-private val recommendations = Regex("^(?:猜你喜欢|为你推荐|为您推荐|推荐商品|更多好物|你可能还喜欢)")
-private val shopLabel = Regex("""^(?:店铺|门店|店家|餐厅|商店)(?:名称|名)?\s*:?\s*""")
-private val productLabel = Regex("""^(?:商品(?:名称|名|信息|描述)?|套餐(?:名称|名)?|团购项目|订单商品|购买商品)\s*:?\s*""")
-private val shoppingNoise = Regex("再来一单|猜你喜欢|配送|收货|地址|订单号|电话号码|发票|客服|已支付|支付渠道|支付工具|团购券")
+private val recommendations = Regex("^(?:猜你喜欢|为你推荐|为您推荐|推荐商品|更多好物|你可能还喜欢|附近推荐|热销推荐)")
 
-/** Strictly scoped to a completed purchase on one of the supported merchant apps. */
-private fun ScreenSnapshot.readMerchantPayment(source: SourceType): ParsedTransactionDraft? {
-    val window = windowClassName.orEmpty()
-    if (capturedAtEpochMs < 0 || excludedWindow.containsMatchIn(window) || shoppingWindow.containsMatchIn(window)) return null
-    val frame = lines()
-    val combined = frame.joinToString("") { it.key }
-    if (excludedText.containsMatchIn(combined) || shoppingVeto.containsMatchIn(combined)) return null
-    if (explicitWallet.containsMatchIn(combined) || frame.any { externalWallet.containsMatchIn(it.key) }) return null
-    // Check vetoes across the entire frame. Recommendation cards below the receipt can have
-    // their own shop, product and even a higher-priority "实付" label.
-    val lines = frame.takeWhile { !recommendations.containsMatchIn(it.key) }
-    val headingPattern = shopHeadings.getValue(source)
-    val heading = lines.firstNotNullOfOrNull { line ->
-        headingPattern.find(line.key)?.value?.takeIf { headingSuffix.containsMatchIn(line.key.removePrefix(it)) }
-    } ?: return null
-    val method = lines.paymentMethod(merchantPage = true)
-    val paidLabel = lines.any { actualLabel.find(it.key)?.range?.first == 0 || it.key.startsWith("已支付") }
-    // A submitted order alone is not a payment. In particular, a delivery fee or a current
-    // product price must never be mistaken for the order total on a pay-later page.
-    if (heading == "下单成功" && !paidLabel && method == null) return null
-    val hasAction = lines.any { completion.matches(it.key) || resultActions.matches(it.key) }
-    val amount = lines.paidAmount(heading, merchantPage = true) ?: return null
-    val shops = mutableSetOf<String>()
-    val products = mutableSetOf<String>()
-    val other = mutableSetOf<String>()
-    for ((index, line) in lines.withIndex()) {
-        if (line.key.startsWith(heading) || methodLabel.containsMatchIn(line.key) ||
-            retailerMethod.matches(line.key) || shoppingNoise.containsMatchIn(line.key)
-        ) continue
-        val product = productLabel.find(line.text)
-        val label = product ?: shopLabel.find(line.text) ?: merchantLabel.find(line.text)
-        if (label == null && line.clickable) continue
-        val value = if (label == null) line.text else {
-            line.text.removePrefix(label.value).ifBlank { lines.getOrNull(index + 1)?.text.orEmpty() }
-        }
-        if (retailerMethod.matches(value) || shoppingNoise.containsMatchIn(value)) continue
-        val party = value.cleanParty() ?: continue
-        when {
-            product != null -> products.add(party)
-            label != null -> shops.add(party)
-            else -> other.add(party)
+private data class Heading(val index: Int, val title: String, val type: EntryType)
+
+private fun List<Line>.headings(source: SourceType): List<Heading> {
+    val shop = shopHeadings[source]
+    val patterns = if (shop != null) mapOf(EntryType.EXPENSE to shop) else outcomes
+    return mapIndexedNotNull { index, line ->
+        patterns.firstNotNullOfOrNull { (type, pattern) ->
+            val title = pattern.find(line.key)?.value ?: return@firstNotNullOfOrNull null
+            if (headingSuffix.containsMatchIn(line.key.removePrefix(title))) Heading(index, title, type) else null
         }
     }
-    if (shops.size > 1) return null
-    if (method == null && !paidLabel && !hasAction && shops.isEmpty() && products.isEmpty()) return null
-    val product = products.singleOrNull()
-    val name = shops.singleOrNull() ?: product ?: other.singleOrNull()?.takeIf { products.isEmpty() } ?: return null
-    return ParsedTransactionDraft(
-        type = EntryType.EXPENSE, originalAmountMinor = amount, currency = CurrencyCode.CNY,
-        explicitCnyFen = amount, merchant = name, paymentChannel = method,
+}
+
+/** Diagnostics and production share every gate. Reasons never echo text from the screen. */
+internal fun ScreenSnapshot.diagnoseReceipt(): ParseDiagnostic {
+    fun reject(reason: String, heading: String? = null, fen: Long? = null) =
+        ParseDiagnostic(null, reason, heading, fen, null, nodes.size)
+
+    val source = source() ?: return reject("不支持的应用")
+    val shopping = source.isMerchantCapture()
+    val window = windowClassName.orEmpty()
+    if (capturedAtEpochMs !in 0..253402300799999L) return reject("采集时间无效")
+    if (excludedWindow.containsMatchIn(window) || (shopping && shoppingWindow.containsMatchIn(window))) {
+        return reject("历史记录、聊天或商品窗口")
+    }
+    val frame = lines() ?: return reject("节点数量或文本长度超限")
+    if (frame.isEmpty()) return reject("无可读节点")
+    // Never take a title, price, button or payment method from the recommendation feed.
+    val receipt = frame.takeWhile { !recommendations.containsMatchIn(it.key) }
+    val headings = receipt.headings(source)
+    val primary = headings.firstOrNull { it.title != "已支付" && it.title != "下单成功" } ?: headings.firstOrNull()
+    val title = primary?.title
+    // Only a self-contained link BELOW the success heading is navigation. A real order
+    // title (even split across nodes) or historical window always takes precedence.
+    val region = if (shopping) receipt else frame
+    val combined = buildString {
+        region.forEachIndexed { index, line ->
+            if (primary != null && index > primary.index && orderLink.matches(line.key)) append('|')
+            else append(line.key)
+        }
+    }
+    if (history.containsMatchIn(combined)) return reject("历史账单或订单详情", title)
+    if (unsafeState.containsMatchIn(combined)) return reject("未付款、交易异常或验证页面", title)
+    if (shopping && shoppingVeto.containsMatchIn(combined)) return reject("商品、购物车、直播或退款页面", title)
+    if (primary == null) return reject("未找到实时成功标题")
+    if (headings.any { it.type != primary.type }) return reject("存在冲突的交易方向", primary.title)
+    if (shopping && (explicitWallet.containsMatchIn(combined) || receipt.any { externalWallet.containsMatchIn(it.key) })) {
+        return reject("商户页明确使用微信或支付宝，交由钱包记录", primary.title)
+    }
+    val paid = receipt.paidAmount(primary, shopping)
+    val amount = paid.fen ?: return reject(paid.reason, primary.title)
+    if (amount == 0L) return reject("零元小票不自动入账", primary.title, amount)
+    val method = receipt.paymentMethod(shopping)
+    val hasAction = receipt.any {
+        completion.matches(it.key) || (shopping && (resultActions.matches(it.key) || orderLink.matches(it.key)))
+    }
+    if (primary.type != EntryType.EXPENSE && !hasAction) {
+        return reject("非消费交易缺少完成按钮", primary.title, amount)
+    }
+    if (primary.title == "下单成功" && !paid.paymentLabel && method == null) {
+        return reject("仅下单，缺少实付证据", primary.title, amount)
+    }
+    // A status badge in an order list is weaker than a live success title.
+    if (primary.title == "已支付" && !hasAction && method == null && !paid.paymentLabel) {
+        return reject("仅有已支付状态，缺少回执证据", primary.title, amount)
+    }
+    val parties = receipt.parties(primary, paid.index)
+    if (parties.conflict) return reject("存在多个不同的明确收款方", primary.title, amount)
+    val merchant = parties.name ?: source.fallbackMerchant()?.takeIf { primary.type == EntryType.EXPENSE }
+        ?: return reject("非消费交易缺少交易对方", primary.title, amount)
+    val draft = ParsedTransactionDraft(
+        type = primary.type, originalAmountMinor = amount, currency = CurrencyCode.CNY,
+        explicitCnyFen = amount, merchant = merchant, paymentChannel = method,
         occurredAtEpochMs = capturedAtEpochMs, sourceType = source,
         fingerprint = stableFingerprint(
-            source.name, EntryType.EXPENSE.name, amount.toString(), normalizeName(name), capturedAtEpochMs.toString(),
+            source.name, primary.type.name, amount.toString(), normalizeName(merchant), capturedAtEpochMs.toString(),
         ),
-        rawSnippet = redactedSnippet("$heading " + Money(amount).toDisplayString()),
-        note = product?.takeUnless { it == name }.orEmpty(),
+        rawSnippet = redactedSnippet(primary.title + " " + Money(amount).toDisplayString()),
+        note = parties.product?.takeUnless { it == merchant }.orEmpty(),
     )
+    val reason = if (parties.name == null) "已识别实付，使用平台默认商户" else "已识别交易回执"
+    return ParseDiagnostic(draft, reason, primary.title, amount, merchant, nodes.size)
 }
 
 private val actualLabel = Regex("(?:本次|订单|本单|合计)?(?:实际支付|实际付款|实际扣款|实付款?|实扣|实收|实际到账)(?:金额)?")
@@ -236,13 +239,20 @@ private val standalone = Regex("""[+−-]?(?:¥|人民币|CNY)?[+−-]?(\d[\d,.]
 private val currencyOnly = Regex("""[+−-]?(?:¥|人民币|CNY)""")
 private val fractionalPart = Regex("""\.\d{1,2}元?""")
 private val promoTail = Regex("""[(]?(?:已优惠|已立减|原价|已省|含优惠|优惠金额|已减免).*$""")
+private val debitLabels = setOf("已支付", "支付金额", "付款金额", "扣款金额")
+
+private data class PaidAmount(
+    val fen: Long?, val index: Int, val paymentLabel: Boolean, val reason: String,
+)
 
 /** A conflicting top-ranked amount is unsafe. Never fall back to an original price on a bad 实付. */
-private fun List<Line>.paidAmount(heading: String, merchantPage: Boolean = false): Long? {
+private fun List<Line>.paidAmount(heading: Heading, shopping: Boolean): PaidAmount {
     var highest = 0
+    var anchor = -1
+    var paymentLabel = false
     val candidates = mutableSetOf<Long?>()
     for ((index, line) in withIndex()) {
-        val text = line.key.removePrefix(heading).trim(':')
+        val text = line.key.removePrefix(heading.title).trim(':')
         if (text.isEmpty()) continue
         val actual = actualLabel.find(text)?.takeIf {
             it.range.first == 0 || text.startsWith("原价") || text.startsWith("订单金额") || text.startsWith("已优惠")
@@ -257,12 +267,14 @@ private fun List<Line>.paidAmount(heading: String, merchantPage: Boolean = false
         var value = text.substring(label?.range?.last?.plus(1) ?: 0).trim(':')
         val previous = getOrNull(index - 1)?.key.orEmpty()
         if (rank == 1) {
-            // Merchant pages often contain a carousel of prices below the receipt.
-            // An unlabeled value must be part of, or immediately adjacent to, the payment heading.
-            if (merchantPage && !line.key.startsWith(heading) && previous != heading &&
-                getOrNull(index + 1)?.key != heading
+            // A bare decimal far from the heading may be a rating. A currency symbol or unit
+            // can identify a monetary line even after several service and product nodes.
+            if (shopping && kotlin.math.abs(index - heading.index) > 3 &&
+                '¥' !in value && !value.endsWith("元") && !value.startsWith("人民币") && !value.startsWith("CNY")
             ) continue
-            if (promo.containsMatchIn(previous) && previous.none(Char::isDigit)) continue
+            if (index != heading.index && previous != heading.title && previous != "出券成功" && promo.containsMatchIn(previous) &&
+                previous.none(Char::isDigit)
+            ) continue
             if (currencyOnly.matches(previous) || fractionalPart.matches(value)) continue
         }
         var cursor = index
@@ -272,14 +284,20 @@ private fun List<Line>.paidAmount(heading: String, merchantPage: Boolean = false
         if (fractionalPart.matches(next)) value += next
         value = value.replace(promoTail, "")
         val number = standalone.matchEntire(value)?.groupValues?.get(1)
-        if (rank == 1 && (number == null || (number == value && '.' !in value && next != "元" && previous != heading))) continue
+        // A standalone status badge can follow the total, before a non-numeric action.
+        // It must not erase that total or reinterpret the next node as a malformed payment.
+        if (text == "已支付" && number == null && value.none(Char::isDigit)) continue
+        // An unlabeled integer might be a coupon code, card suffix or countdown.
+        if (rank == 1 && (number == null || (number == value && '.' !in value && next != "元"))) continue
         if (rank > highest) {
             candidates.clear()
             highest = rank
+            anchor = cursor
+            paymentLabel = actual != null || label?.value in debitLabels
         }
         candidates += number?.let {
             try {
-                Money.fromDecimalString(it).amountMinor.takeIf { fen -> fen > 0L }
+                Money.fromDecimalString(it).amountMinor
             } catch (_: IllegalArgumentException) {
                 null
             } catch (_: ArithmeticException) {
@@ -287,7 +305,13 @@ private fun List<Line>.paidAmount(heading: String, merchantPage: Boolean = false
             }
         }
     }
-    return candidates.singleOrNull()
+    val reason = when {
+        candidates.isEmpty() -> "未找到实付金额"
+        candidates.size > 1 -> "存在多个不同的实付金额"
+        null in candidates -> "实付金额格式无效"
+        else -> ""
+    }
+    return PaidAmount(candidates.singleOrNull(), anchor, paymentLabel, reason)
 }
 
 private val methodLabel = Regex("^(?:付款方式|支付方式|支付渠道|付款渠道|支付工具|扣款方式|扣款账户|付款账户|收款方式|收款账户|入账账户|退款方式|退款至|付款银行):?")
@@ -341,29 +365,65 @@ private val noise = Regex(
         "时间|备注|服务|更多|继续|关注|推荐|奖励|立即|提示|分享|加载|处理中|尾号|到账|退款至|¥|\\d元|^向$|^给$",
 )
 private val trimParty = Regex("""^[\s:•·*|>—-]+|[\s:>]+$""")
+private val shopLabel = Regex("""^(?:店铺|门店|店家|餐厅|商店)(?:名称|名)?\s*:?\s*""")
+private val productLabel = Regex("""^(?:商品(?:名称|名|信息|描述)?|套餐(?:名称|名)?|团购项目|订单商品|购买商品)\s*:?\s*""")
+private val receiptNoise = Regex(
+    "再来一单|配送|收货|地址|电话|手机号|发票|客服|已支付|支付渠道|支付工具|支付中|收银台|安全保护|" +
+        "券码|券号|核销|随时退|过期退|未消费退|免预约|无需预约|有效期|有效至|截止|可用|可退|适用|可使用|" +
+        "去使用|已售|抢购|领券|已购|优惠|倒计时|自动跳转|正在跳转|跳转中|到账|我的钱包|极速支付|知道了|" +
+        "自动关闭|无需操作|详见|请勿|密码|取餐号|联系人|收件人|买家|用户昵称|账号|身份证|邮箱|^按钮$|" +
+        "使用须知|使用规则|请稍候|支付结果|稍后返回|已发放|共\\d+(?:张|份|件)|数量|支付凭证|付款凭证",
+)
+private val likelyShop = Regex("店|餐厅|面馆|饭馆|咖啡|茶饮|茶馆|超市|商场|影院|火锅|烧烤|小吃|便利|书屋|药房|有限公司")
+private val likelyProduct = Regex("套餐|双人|单人|代金|团购|人份|规格|仅限")
+private val currencyNames = setOf("元", "人民币", "CNY", "银行卡", "微信", "美团", "抖音", "京东")
 
 private fun String.cleanParty(): String? {
     val name = replace(trimParty, "").trim()
     if (name.length !in 1..64 || name.none(Char::isLetter) || name != redactedSnippet(name)) return null
-    if (methodLabel.containsMatchIn(name) || promo.containsMatchIn(name) || noise.containsMatchIn(name)) return null
-    if (actualLabel.containsMatchIn(name) || amountLabel.containsMatchIn(name) || name in setOf("元", "人民币", "CNY")) return null
-    if (wallet.matches(name) || card.matches(name) || cardKind.containsMatchIn(name)) return null
+    val key = name.replace(" ", "")
+    if (key in currencyNames || completion.matches(key) || resultActions.matches(key) || retailerMethod.matches(key)) return null
+    if (methodLabel.containsMatchIn(key) || promo.containsMatchIn(key) || noise.containsMatchIn(key) ||
+        receiptNoise.containsMatchIn(key) || actualLabel.containsMatchIn(key) || amountLabel.containsMatchIn(key)
+    ) return null
+    if (wallet.matches(key) || card.matches(key) || cardKind.containsMatchIn(key)) return null
     return name
 }
 
-private fun List<Line>.counterparty(heading: String): String? {
-    val labeled = mutableSetOf<String>()
-    val plain = mutableSetOf<String>()
+private data class Parties(val name: String?, val product: String?, val conflict: Boolean)
+
+/** Preserve explicit shops over products. Only rank nearby safe text if both labels are absent. */
+private fun List<Line>.parties(heading: Heading, amountIndex: Int): Parties {
+    val shops = linkedMapOf<String, String>()
+    var product: String? = null
+    var nearest: String? = null
+    var bestScore = Int.MIN_VALUE
     for ((index, line) in withIndex()) {
-        if (methodLabel.containsMatchIn(line.key)) continue // 付款方式 must not match 付款方.
-        val label = merchantLabel.find(line.text)
+        if (line.key.startsWith(heading.title) || methodLabel.containsMatchIn(line.key)) continue
+        val item = productLabel.find(line.text)
+        val label = item ?: merchantLabel.find(line.text) ?: shopLabel.find(line.text)
         val recipient = payTo.matchEntire(line.text)?.groupValues?.get(1)
         if (label != null || recipient != null) {
-            val value = recipient ?: line.text.removePrefix(label!!.value).ifBlank { getOrNull(index + 1)?.text.orEmpty() }
-            value.cleanParty()?.let(labeled::add)
-        } else if (!line.clickable && !line.key.startsWith(heading)) {
-            line.text.cleanParty()?.let(plain::add)
+            val value = recipient ?: line.text.removePrefix(requireNotNull(label).value)
+                .ifBlank { getOrNull(index + 1)?.text.orEmpty() }
+            val name = value.cleanParty() ?: continue
+            if (item == null) shops.putIfAbsent(normalizeName(name), name)
+            else if (product == null) product = name
+            continue
+        }
+        if (line.clickable || index == amountIndex) continue
+        val distance = minOf(kotlin.math.abs(index - heading.index), kotlin.math.abs(index - amountIndex))
+        if (distance > 8) continue
+        val name = line.text.cleanParty() ?: continue
+        val score = when {
+            likelyProduct.containsMatchIn(name) -> -10
+            likelyShop.containsMatchIn(name) -> 10
+            else -> 0
+        } - distance
+        if (score > bestScore) {
+            nearest = name
+            bestScore = score
         }
     }
-    return if (labeled.isEmpty()) plain.singleOrNull() else labeled.singleOrNull()
+    return Parties(shops.values.firstOrNull() ?: product ?: nearest, product, shops.size > 1)
 }

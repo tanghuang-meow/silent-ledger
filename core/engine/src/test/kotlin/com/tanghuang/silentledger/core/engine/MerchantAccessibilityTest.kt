@@ -148,7 +148,9 @@ class MerchantAccessibilityTest {
         assertTrue(draft.note.isEmpty())
         assertNull(parser.parse(page(mall, "支付成功", "店铺：茶馆", section, "实付：¥9.90")))
         for (veto in listOf("订单详情", "支付方式：微信支付")) {
-            assertNull(parser.parse(receipt.copy(nodes = receipt.nodes + UiNodeSnapshot(text = veto))))
+            val marker = UiNodeSnapshot(text = veto)
+            assertNull(parser.parse(receipt.copy(nodes = listOf(marker) + receipt.nodes)))
+            assertEquals(draft, parser.parse(receipt.copy(nodes = receipt.nodes + marker)))
         }
     }
 
