@@ -3,7 +3,7 @@ package com.tanghuang.silentledger.data
 import android.content.Context
 import com.tanghuang.silentledger.core.database.IngestOutcome
 import com.tanghuang.silentledger.core.database.LedgerRepository
-import com.tanghuang.silentledger.core.engine.CompositeBillCsvParser
+import com.tanghuang.silentledger.core.engine.CompositeBillStatementParser
 import com.tanghuang.silentledger.core.engine.DefaultCategoryRuleEngine
 import com.tanghuang.silentledger.core.engine.LedgerAnalyticsEngine
 import com.tanghuang.silentledger.core.engine.MonthlyDashboardMetrics
@@ -13,6 +13,7 @@ import com.tanghuang.silentledger.core.model.DuplicateCandidate
 import com.tanghuang.silentledger.core.model.EntrySource
 import com.tanghuang.silentledger.core.model.EntryType
 import com.tanghuang.silentledger.core.model.FixedExpenseItem
+import com.tanghuang.silentledger.core.model.IgnoreRule
 import com.tanghuang.silentledger.core.model.LedgerEntry
 import com.tanghuang.silentledger.core.model.Money
 import com.tanghuang.silentledger.core.model.ParsedTransactionDraft
@@ -42,9 +43,10 @@ import java.time.YearMonth
 import java.util.Calendar
 import java.util.UUID
 
-data class CsvImportSummary(
+data class StatementImportSummary(
     val fileName: String,
-    val insertedCount: Int,
+    val insertedActiveCount: Int,
+    val insertedIgnoredCount: Int,
     val attachedCount: Int,
     val queuedDuplicateCount: Int,
     val skippedDuplicateCount: Int,
@@ -57,6 +59,8 @@ data class SilentLedgerUiState(
     val selectedMonth: Int,
     val monthlyBudgetCnyFen: Long? = null,
     val entries: List<LedgerEntry> = emptyList(),
+    val ignoredEntries: List<LedgerEntry> = emptyList(),
+    val ignoreRules: List<IgnoreRule> = listOf(IgnoreRule.zero),
     val pendingDuplicates: List<DuplicateCandidate> = emptyList(),
     val rules: List<CategoryRule> = emptyList(),
     val fixedExpenses: List<FixedExpenseItem> = emptyList(),
@@ -67,7 +71,7 @@ data class SilentLedgerUiState(
     val previewWeatherOverride: WeatherCondition? = null,
     val isRefreshingWeather: Boolean = false,
     val vivoHealth: VivoHealthStatus,
-    val lastCsvImport: CsvImportSummary? = null,
+    val lastStatementImport: StatementImportSummary? = null,
     val isBusy: Boolean = false,
     val statusBannerMessage: String? = null,
 ) {
@@ -82,7 +86,7 @@ private data class LocalPrefsState(
     val previewWeatherOverride: WeatherCondition? = null,
     val isRefreshingWeather: Boolean = false,
     val vivoHealth: VivoHealthStatus,
-    val lastCsvImport: CsvImportSummary? = null,
+    val lastStatementImport: StatementImportSummary? = null,
     val isBusy: Boolean = false,
     val statusBannerMessage: String? = null,
 )
@@ -90,6 +94,8 @@ private data class LocalPrefsState(
 private data class LedgerSnapshotBundle(
     val period: YearMonth,
     val entries: List<LedgerEntry>,
+    val ignoredEntries: List<LedgerEntry>,
+    val ignoreRules: List<IgnoreRule>,
     val pendingDuplicates: List<DuplicateCandidate>,
     val rules: List<CategoryRule>,
     val fixedExpenses: List<FixedExpenseItem>,
@@ -105,7 +111,7 @@ class LedgerUiController(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val weatherRepo = WeatherRepository(appContext)
     private val analyticsEngine = LedgerAnalyticsEngine()
-    private val csvParser = CompositeBillCsvParser()
+    private val statementParser = CompositeBillStatementParser()
     private val ruleEngine = DefaultCategoryRuleEngine()
 
     private val initialPeriod: YearMonth = YearMonth.now()
@@ -138,7 +144,7 @@ class LedgerUiController(
             repository.observeMonthlyBudget(period.year, period.monthValue)
         }
 
-        val dbBundleFlow: Flow<LedgerSnapshotBundle> = combine(
+        val primaryFlow = combine(
             selectedPeriod,
             repository.observeActiveEntries(),
             repository.observePendingDuplicates(),
@@ -146,22 +152,34 @@ class LedgerUiController(
             repository.observeFixedExpenses(),
         ) { period, entries, pending, rules, fixed ->
             Quint(period, entries, pending, rules, fixed)
-        }.combine(budgetFlow) { q, budget ->
+        }
+
+        val quarantineFlow = combine(
+            repository.observeIgnoredEntries(),
+            repository.observeIgnoreRules(),
+            budgetFlow,
+        ) { ignoredEntries, ignoreRules, budget ->
+            Triple(ignoredEntries, ignoreRules, budget)
+        }
+
+        val dbBundleFlow: Flow<LedgerSnapshotBundle> = combine(primaryFlow, quarantineFlow) { q, qr ->
             val metrics = analyticsEngine.monthly(
                 entries = q.entries,
                 year = q.period.year,
                 month = q.period.monthValue,
-                monthlyBudgetCnyFen = budget,
+                monthlyBudgetCnyFen = qr.third,
                 fixedExpenses = q.fixed,
                 pendingDuplicateCount = q.pending.size,
             )
             LedgerSnapshotBundle(
                 period = q.period,
                 entries = q.entries,
+                ignoredEntries = qr.first,
+                ignoreRules = qr.second,
                 pendingDuplicates = q.pending,
                 rules = q.rules,
                 fixedExpenses = q.fixed,
-                budget = budget,
+                budget = qr.third,
                 metrics = metrics,
             )
         }.flowOn(Dispatchers.Default)
@@ -173,6 +191,8 @@ class LedgerUiController(
                     selectedMonth = db.period.monthValue,
                     monthlyBudgetCnyFen = db.budget,
                     entries = db.entries,
+                    ignoredEntries = db.ignoredEntries,
+                    ignoreRules = db.ignoreRules,
                     pendingDuplicates = db.pendingDuplicates,
                     rules = db.rules,
                     fixedExpenses = db.fixedExpenses,
@@ -183,7 +203,7 @@ class LedgerUiController(
                     previewWeatherOverride = prefs.previewWeatherOverride,
                     isRefreshingWeather = prefs.isRefreshingWeather,
                     vivoHealth = prefs.vivoHealth,
-                    lastCsvImport = prefs.lastCsvImport,
+                    lastStatementImport = prefs.lastStatementImport,
                     isBusy = prefs.isBusy,
                     statusBannerMessage = prefs.statusBannerMessage,
                 )
@@ -385,13 +405,18 @@ class LedgerUiController(
             runCatching {
                 withContext(Dispatchers.IO) {
                     val outcome = repository.ingestDraft(draft)
-                    if (outcome is IngestOutcome.Inserted) {
+                    if (outcome is IngestOutcome.Inserted && !outcome.ignored) {
                         repository.updateEntryCategory(outcome.entryId, categoryId)
                     }
                     outcome
                 }
-            }.onSuccess {
-                showBanner("已记录 ${draft.merchant}")
+            }.onSuccess { outcome ->
+                val msg = if (outcome is IngestOutcome.Inserted && outcome.ignored) {
+                    "该笔触发隔离规则，已放入隔离区"
+                } else {
+                    "已记录 ${draft.merchant}"
+                }
+                showBanner(msg)
             }.onFailure { e ->
                 showBanner("保存失败：${e.message}")
             }
@@ -472,8 +497,66 @@ class LedgerUiController(
         }
     }
 
-    fun importOfficialCsv(fileName: String, rawBytes: ByteArray) {
-        if (rawBytes.size > MAX_CSV_BYTES) {
+    fun toggleIgnoreRule(rule: IgnoreRule) {
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { repository.saveIgnoreRule(rule.copy(enabled = !rule.enabled)) }
+            }.onSuccess {
+                val label = if (rule.id == IgnoreRule.ZERO_ID) "全局零元自动隔离" else "隔离规则「${rule.merchantKeyword}」"
+                showBanner(if (!rule.enabled) "已开启 $label" else "已暂停 $label")
+            }.onFailure { e ->
+                showBanner("更新隔离规则失败：${e.message}")
+            }
+        }
+    }
+
+    fun addIgnoreRule(merchantKeyword: String, paymentChannelContains: String?, onlyZeroAmount: Boolean) {
+        val trimmed = merchantKeyword.trim()
+        if (trimmed.isEmpty()) {
+            showBanner("请输入要隔离的商户关键词")
+            return
+        }
+        val rule = IgnoreRule(
+            id = UUID.randomUUID().toString(),
+            merchantKeyword = trimmed,
+            paymentChannelContains = paymentChannelContains?.trim()?.takeIf { it.isNotEmpty() },
+            onlyZeroAmount = onlyZeroAmount,
+            enabled = true,
+        )
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { repository.saveIgnoreRule(rule) }
+            }.onSuccess {
+                showBanner("已添加隔离规则「$trimmed」（对后续新消费生效）")
+            }.onFailure { e ->
+                showBanner("添加隔离规则失败：${e.message}")
+            }
+        }
+    }
+
+    fun deleteIgnoreRule(id: String) {
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { repository.deleteIgnoreRule(id) }
+            }.onSuccess { showBanner("已删除隔离规则") }
+        }
+    }
+
+    fun restoreIgnoredEntry(entry: LedgerEntry) {
+        val targetType = entry.originalType?.takeIf { it != EntryType.IGNORED } ?: EntryType.EXPENSE
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { repository.restoreIgnoredEntry(entry.id, targetType) }
+            }.onSuccess {
+                showBanner("已将「${entry.merchant}」恢复到主账本")
+            }.onFailure { e ->
+                showBanner("恢复失败：${e.message}")
+            }
+        }
+    }
+
+    fun importOfficialStatement(fileName: String, rawBytes: ByteArray) {
+        if (rawBytes.size > MAX_STATEMENT_BYTES) {
             showBanner("账单文件超过 8 MiB，请分段导出后再导入")
             return
         }
@@ -481,15 +564,16 @@ class LedgerUiController(
             localPrefs.update { it.copy(isBusy = true) }
             runCatching {
                 withContext(Dispatchers.IO) {
-                    val parsed = csvParser.parse(rawBytes, fileName)
+                    val parsed = statementParser.parse(rawBytes, fileName)
                     val outcomes = if (parsed.drafts.isNotEmpty()) {
                         repository.ingestDrafts(parsed.drafts)
                     } else {
                         emptyList()
                     }
-                    CsvImportSummary(
+                    StatementImportSummary(
                         fileName = fileName,
-                        insertedCount = outcomes.count { it is IngestOutcome.Inserted },
+                        insertedActiveCount = outcomes.count { it is IngestOutcome.Inserted && !it.ignored },
+                        insertedIgnoredCount = outcomes.count { it is IngestOutcome.Inserted && it.ignored },
                         attachedCount = outcomes.count { it is IngestOutcome.AttachedToExisting },
                         queuedDuplicateCount = outcomes.count { it is IngestOutcome.QueuedDuplicate },
                         skippedDuplicateCount = outcomes.count { it is IngestOutcome.Skipped },
@@ -501,13 +585,13 @@ class LedgerUiController(
                 localPrefs.update {
                     it.copy(
                         isBusy = false,
-                        lastCsvImport = summary,
-                        statusBannerMessage = "导入完成：新增 ${summary.insertedCount} · 合并来源 ${summary.attachedCount} · 待核对 ${summary.queuedDuplicateCount}",
+                        lastStatementImport = summary,
+                        statusBannerMessage = "导入完成：新增 ${summary.insertedActiveCount} · 隔离 ${summary.insertedIgnoredCount} · 合并 ${summary.attachedCount} · 待核对 ${summary.queuedDuplicateCount}",
                     )
                 }
             }.onFailure { e ->
                 localPrefs.update {
-                    it.copy(isBusy = false, statusBannerMessage = "CSV 导入失败：${e.message}")
+                    it.copy(isBusy = false, statusBannerMessage = "账单导入失败：${e.message}")
                 }
             }
         }
@@ -535,7 +619,6 @@ class LedgerUiController(
         }
     }
 
-    /** Optional 1-tap realistic sample data generator in Settings so user can preview charts immediately. */
     fun seedSampleDataForPreview() {
         val period = selectedPeriod.value
         val today = Calendar.getInstance().get(Calendar.DAY_OF_MONTH).coerceAtMost(period.lengthOfMonth())
@@ -580,6 +663,18 @@ class LedgerUiController(
                 sourceType = SourceType.WECHAT_BILL_IMPORT,
                 externalTradeNo = "420000999888777",
                 fingerprint = "demo-noodle-csv-$period",
+            ),
+            ParsedTransactionDraft(
+                type = EntryType.EXPENSE,
+                originalAmountMinor = 0L,
+                currency = CurrencyCode.CNY,
+                merchant = "企鹅科技",
+                paymentChannel = "通用小票",
+                occurredAtEpochMs = ts(today, 13, 8),
+                sourceType = SourceType.ALIPAY_BILL_IMPORT,
+                externalTradeNo = "2026122723001485409999",
+                fingerprint = "demo-qie-zero-$period",
+                note = "企鹅共享",
             ),
             ParsedTransactionDraft(
                 type = EntryType.EXPENSE,
@@ -653,7 +748,7 @@ class LedgerUiController(
                     repository.ingestDrafts(drafts)
                 }
             }.onSuccess {
-                showBanner("已写入本地体验样例（含双来源合并、外币估算、退款冲减与 1 笔待核对）")
+                showBanner("已写入体验样例（含 0 元企鹅科技自动隔离、双来源合并、外币与退款冲减）")
             }.onFailure { e ->
                 showBanner("写入样例失败：${e.message}")
             }
@@ -677,6 +772,6 @@ class LedgerUiController(
     )
 
     companion object {
-        const val MAX_CSV_BYTES = 8 * 1024 * 1024 // 8 MiB per core/README.md
+        const val MAX_STATEMENT_BYTES = 8 * 1024 * 1024 // 8 MiB per core/README.md
     }
 }

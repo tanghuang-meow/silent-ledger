@@ -129,7 +129,11 @@ fun SilentLedgerApp(controller: LedgerUiController) {
                         onToggleRule = controller::toggleRule,
                         onApplyRuleToHistory = controller::applyRuleToHistory,
                         onDeleteRule = controller::deleteRule,
-                        onImportCsv = controller::importOfficialCsv,
+                        onToggleIgnoreRule = controller::toggleIgnoreRule,
+                        onAddIgnoreRule = controller::addIgnoreRule,
+                        onDeleteIgnoreRule = controller::deleteIgnoreRule,
+                        onRestoreIgnoredEntry = controller::restoreIgnoredEntry,
+                        onImportStatement = controller::importOfficialStatement,
                         bottomPadding = contentBottom,
                     )
 

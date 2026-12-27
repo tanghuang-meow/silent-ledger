@@ -18,13 +18,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * Silent, zero-overlay AccessibilityService scoped strictly to WeChat & Alipay.
+ * Silent, zero-overlay AccessibilityService scoped strictly to WeChat, Alipay, JD, Meituan, and Douyin.
  *
  * Lifecycle guarantees per core/README.md:
  * - Single AccessibilitySessionDebouncer reused across service lifetime (never reset per frame,
  *   preserving the 45s cooldown table).
  * - Two consistent frames emit immediately; a single frame flushes after settleMs (500ms).
- * - New frames cancel prior flush timers; leaving WeChat/Alipay cancels pending flush timers.
+ * - New frames cancel prior flush timers; leaving supported payment apps cancels pending timers.
  * - Never persists or logs raw screen trees.
  */
 class SilentAccessibilityService : AccessibilityService() {
@@ -42,7 +42,7 @@ class SilentAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString()
-        if (pkg != WECHAT_PACKAGE && pkg != ALIPAY_PACKAGE) {
+        if (pkg == null || pkg !in SUPPORTED_PACKAGES) {
             cancelPendingFlush()
             return
         }
@@ -133,5 +133,18 @@ class SilentAccessibilityService : AccessibilityService() {
     companion object {
         const val WECHAT_PACKAGE = "com.tencent.mm"
         const val ALIPAY_PACKAGE = "com.eg.android.AlipayGphone"
+        const val JD_PACKAGE = "com.jingdong.app.mall"
+        const val MEITUAN_PACKAGE = "com.sankuai.meituan"
+        const val MEITUAN_WAIMAI_PACKAGE = "com.sankuai.meituan.takeoutnew"
+        const val DOUYIN_PACKAGE = "com.ss.android.ugc.aweme"
+
+        val SUPPORTED_PACKAGES: Set<String> = setOf(
+            WECHAT_PACKAGE,
+            ALIPAY_PACKAGE,
+            JD_PACKAGE,
+            MEITUAN_PACKAGE,
+            MEITUAN_WAIMAI_PACKAGE,
+            DOUYIN_PACKAGE,
+        )
     }
 }

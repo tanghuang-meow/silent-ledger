@@ -257,8 +257,8 @@ fun SettingsScreen(
 
                 Spacer(modifier = Modifier.height(12.dp))
                 PermissionCheckRow(
-                    title = "1. 无障碍服务（抓微信/支付宝支付成功页）",
-                    subtitle = "仅监听微信与支付宝，绝不读聊天内容或历史账单页",
+                    title = "1. 无障碍服务（抓微信/支付宝/京东/美团/抖音支付页）",
+                    subtitle = "仅监听上述 5 类 App 的实时支付成功页，严格拦截历史账单页，绝不读聊天内容",
                     granted = h.isAccessibilityEnabled,
                     actionLabel = if (h.isAccessibilityEnabled) "已开启" else "去开启",
                     onAction = { VivoSystemHelper.openAccessibilitySettings(context) },
