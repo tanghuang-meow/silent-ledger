@@ -71,6 +71,9 @@ internal interface LedgerDao {
 
     @Insert suspend fun insertEntry(row: EntryRow)
     @Update suspend fun updateEntry(row: EntryRow)
+    @Query("""UPDATE entries SET categoryId=:category, needsCategoryReview=0, updatedAtEpochMs=:now
+        WHERE linkedEntryId=:purchase AND type='REFUND' AND deletedAtEpochMs IS NULL AND categoryId!=:category""")
+    suspend fun categorizeRefunds(purchase: String, category: String, now: Long)
     @Insert suspend fun insertSource(row: SourceRow)
     @Insert suspend fun insertReview(row: ReviewRow)
     @Update suspend fun updateReview(row: ReviewRow)

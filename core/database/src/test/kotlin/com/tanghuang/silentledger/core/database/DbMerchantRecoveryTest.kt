@@ -206,4 +206,35 @@ class DbMerchantRecoveryTest {
         assertEquals(IngestOutcome.AttachedToExisting(id), ingestDraft(statement))
         assertEquals(statement.merchant, observeActiveEntries().first().single().merchant)
     }
+
+    @Test fun resolvingOneReviewCannotSilentlyMergeTwoDifferentOrdersIntoOnePurchase() = exercise {
+        val id = (ingestDraft(wallet) as IngestOutcome.Inserted).entryId
+        ingestDrafts(listOf(statement, statement.copy(externalTradeNo = "A2", fingerprint = "another")))
+        val (first, second) = observePendingDuplicates().first()
+        mergeDuplicate(first.id)
+        val before = exportBackupJson()
+        val error = runCatching { mergeDuplicate(second.id) }.exceptionOrNull()
+        assertTrue(error is IllegalArgumentException)
+        assertEquals(before, exportBackupJson())
+        assertEquals(2, observeSourcesForEntry(id).first().size)
+        keepBothDuplicate(second.id)
+        assertEquals(2, observeActiveEntries().first().size)
+    }
+
+    @Test fun walletWithGenericChannelDoesNotEraseCapturedBankSuffix() = exercise {
+        ingestDraft(shop.copy(paymentChannel = "示例银行信用卡(1234)"))
+        assertTrue(ingestDraft(wallet) is IngestOutcome.AttachedToExisting)
+        assertEquals("示例银行信用卡(1234)", observeActiveEntries().first().single().accountName)
+    }
+
+    @Test fun conflictingWalletAndShopStaySeparateAfterReviewAndReimport() = exercise {
+        val store = shop.copy(paymentChannel = "示例银行信用卡(1234)")
+        val other = wallet.copy(paymentChannel = "示例银行储蓄卡(5678)")
+        ingestDraft(store)
+        val review = ingestDraft(other) as IngestOutcome.QueuedDuplicate
+        keepBothDuplicate(review.candidateId)
+        assertEquals(2, importBackupJson(exportBackupJson()))
+        assertTrue(ingestDrafts(listOf(other, store)).all { it is IngestOutcome.Skipped })
+        assertTrue(observePendingDuplicates().first().isEmpty())
+    }
 }

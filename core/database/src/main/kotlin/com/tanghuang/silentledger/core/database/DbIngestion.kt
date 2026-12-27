@@ -119,12 +119,20 @@ internal class Ingestion(
         val merchantApp = d.sourceType.isMerchantCapture()
         val wallet = d.sourceType.isWalletCapture()
         val previousSources = dao.sourcesFor(id).map { it.source }
+        // Another review may have been resolved since this draft was queued. Recheck
+        // inside the write transaction, keeping a conflicting review available for "keep both".
+        if (d.externalTradeNo != null) {
+            require(previousSources.none {
+                it.sourceType.platform() == d.sourceType.platform() &&
+                    !it.externalTradeNo.isNullOrBlank() && it.externalTradeNo != d.externalTradeNo
+            }) { "该账单已有同平台的不同交易单号，请选择两笔都保留" }
+        }
         val fromStore = previousSources.any { it.sourceType.isMerchantCapture() }
         val hasWallet = previousSources.any { it.sourceType.isWalletCapture() }
         val imported = d.sourceType == SourceType.WECHAT_BILL_IMPORT || d.sourceType == SourceType.ALIPAY_BILL_IMPORT
-        val precise = channel.any(Char::isDigit) && !entry.accountName.any(Char::isDigit)
-        val prefer = entry.accountName.isBlank() || (wallet && fromStore) ||
-            (!(merchantApp && hasWallet) && (precise || (imported && !entry.accountName.any(Char::isDigit))))
+        val lacksCard = !entry.accountName.any(Char::isDigit)
+        val prefer = entry.accountName.isBlank() || (lacksCard &&
+            (channel.any(Char::isDigit) || (wallet && fromStore) || imported))
         // A display name that no longer matches any source may have been edited. Replace
         // only an untouched fallback, or a wallet label with the actual shop on handoff.
         val originalNames = previousSources.filter { it.rawMerchant == entry.merchant }
@@ -145,6 +153,9 @@ internal class Ingestion(
             needsCategoryReview = revised?.needsReview ?: entry.needsCategoryReview,
         )
         dao.updateEntry(EntryRow(updated))
+        if (updated.type == EntryType.EXPENSE && updated.categoryId != entry.categoryId) {
+            dao.categorizeRefunds(updated.id, updated.categoryId, now)
+        }
         saveSource(updated, d)
     }
 

@@ -251,4 +251,28 @@ class DbRepositoryTest {
         keepBothDuplicate(pending.id)
         assertEquals(2, observeActiveEntries().first().size)
     }
+
+    @Test fun linkedRefundTracksItsPurchaseAfterBothCategoryEditsAndRuleReplay() = exercise {
+        val purchase = (ingestDraft(bill) as IngestOutcome.Inserted).entryId
+        ingestDraft(refund)
+        updateEntryCategory(purchase, "daily")
+        assertTrue(observeActiveEntries().first().all { it.categoryId == "daily" })
+        assertEquals(1, applyRuleToHistory(CategoryRule("r", "面馆", "面馆", targetCategoryId = "food")))
+        assertEquals(2, importBackupJson(exportBackupJson()))
+        assertTrue(observeActiveEntries().first().all { it.categoryId == "food" })
+    }
+
+    @Test fun racingTwoReviewMergesCommitAtMostOneNumberedOrder() = exercise {
+        ingestDraft(capture.copy(merchant = "微信消费"))
+        ingestDrafts(listOf(bill, bill.copy(fingerprint = "second", externalTradeNo = "different")))
+        val reviews = observePendingDuplicates().first()
+        assertEquals(2, reviews.size)
+        val results = coroutineScope {
+            reviews.map { async(Dispatchers.Default) { runCatching { mergeDuplicate(it.id) } } }.awaitAll()
+        }
+        assertEquals(1, results.count { it.isSuccess })
+        assertEquals(1, observePendingDuplicates().first().size)
+        val entry = observeActiveEntries().first().single()
+        assertEquals(2, observeSourcesForEntry(entry.id).first().size)
+    }
 }

@@ -331,4 +331,37 @@ class DeduplicationTest {
     fun rejectsUnspecifiedSourceIdentity() {
         assertThrows(IllegalArgumentException::class.java) { decide(bill.copy(fingerprint = " ")) }
     }
+
+    @ParameterizedTest
+    @EnumSource(SourceType::class, names = ["JD_ACCESSIBILITY", "MEITUAN_ACCESSIBILITY", "DOUYIN_ACCESSIBILITY"])
+    fun explicitCardConflictBeatsCrossAppTiming(shop: SourceType) {
+        for (wallet in listOf(SourceType.WECHAT_ACCESSIBILITY, SourceType.ALIPAY_ACCESSIBILITY)) {
+            for ((first, second) in listOf(wallet to shop, shop to wallet)) {
+                val existing = payment.copy(sourceType = first)
+                val draft = store.copy(sourceType = second, paymentChannel = "信用卡(8462)")
+                val candidate = review(decide(draft, sources = listOf(existing)))
+                assertTrue(candidate.reasons.any { "尾号" in it })
+                assertEquals(entry.id, attached(decide(draft.copy(paymentChannel = "尾号9580"), sources = listOf(existing))))
+            }
+        }
+    }
+
+    @Test fun handoffCannotPickAnArbitraryIdWhenBothObservationsAreEquallyClose() {
+        val other = entry.copy(id = "other")
+        val anotherCapture = payment.copy(id = "other-ui", entryId = other.id, fingerprint = "other-fp")
+        val candidate = review(decide(store, listOf(entry, other), listOf(payment, anotherCapture)))
+        assertTrue(candidate.reasons.any { "多笔" in it })
+    }
+
+    @Test fun competingNumberedBillsAlsoProtectANamedCaptureInEitherFileOrder() {
+        val second = bill.copy(fingerprint = "second", externalTradeNo = "another",
+            occurredAtEpochMs = time - 30_000)
+        for (batch in listOf(listOf(bill, second), listOf(second, bill))) {
+            val batchEngine = DefaultDeduplicationEngine(batch)
+            for (draft in batch) {
+                val candidate = review(batchEngine.evaluate(draft, listOf(entry), listOf(payment), emptySet(), time))
+                assertTrue(candidate.reasons.any { "多笔" in it })
+            }
+        }
+    }
 }

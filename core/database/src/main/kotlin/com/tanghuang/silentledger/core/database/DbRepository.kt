@@ -106,6 +106,7 @@ class RoomLedgerRepository(
                 categoryId = categoryId, needsCategoryReview = false, updatedAtEpochMs = now,
             )
             dao.updateEntry(EntryRow(updated))
+            if (updated.type == EntryType.EXPENSE) dao.categorizeRefunds(entryId, categoryId, now)
             if (createRulePattern != null) {
                 dao.saveRule(RuleRow(categories.fromEntry(updated, createRulePattern, now)))
             }
@@ -177,6 +178,7 @@ class RoomLedgerRepository(
                 categoryId = rule.targetCategoryId, needsCategoryReview = false, updatedAtEpochMs = now,
                 note = e.note.ifBlank { rule.targetNote.orEmpty() },
             )))
+            if (e.type == EntryType.EXPENSE) dao.categorizeRefunds(e.id, rule.targetCategoryId, now)
         }
         matches.size
     }
