@@ -74,10 +74,7 @@ class RoomLedgerRepository(
         db.withTransaction { pipeline(clock()).ingest(draft) }
 
     override suspend fun ingestDrafts(drafts: List<ParsedTransactionDraft>): List<IngestOutcome> =
-        db.withTransaction {
-            val batch = pipeline(clock())
-            drafts.map { batch.ingest(it) }
-        }
+        db.withTransaction { pipeline(clock()).ingestAll(drafts) }
 
     override suspend fun mergeDuplicate(candidateId: String) = resolve(candidateId, ReviewStatus.MERGED)
     override suspend fun keepBothDuplicate(candidateId: String) = resolve(candidateId, ReviewStatus.KEPT_BOTH)

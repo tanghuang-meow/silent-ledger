@@ -143,7 +143,7 @@ private class BillHeader(fields: List<String>) {
         fun optional(index: Int) = get(index).takeUnless { it in placeholder }
         val state = get(status).replace(whitespace, "")
         val category = get(kind)
-        val type = classify(get(flow), category, state, get(item)) ?: return null
+        val type = classify(source, get(flow), category, state, get(item)) ?: return null
         val cents = parseCny(get(amount))
         val timestamp = parseTime(optional(paid) ?: get(time))
         val merchant = optional(peer) ?: optional(item) ?: optional(kind) ?: throw InvalidRow("缺少交易对方")
@@ -224,16 +224,23 @@ private fun parseCny(raw: String): Long {
     }
 }
 
-private val unpaid = Regex("关闭|等待.*付款|待支付|待付款|未付款|未支付|失败|拒绝|取消|已撤销|处理中|退款中|进行中|待收款|待入账")
+private val unpaid = Regex(
+    "关闭|等待[^已]{0,32}付款|待(?:买家|用户|对方)?(?:支付|付款)|未(?:付款|支付|扣款|成功|完成)|货到付款|" +
+        "失败|拒绝|取消|已撤销|处理中|支付中|付款中|退款中|进行中|待收款|待入账",
+)
 private val settled = Regex("成功|完成|已(?:支付|付款|收钱|收款|存入|到账|入账|转入|转出|转账|提现|还款|领取|发货|接收|发放|汇入)")
+private val awaitingFulfilment = Regex("(?:等待|待)(?:(?:卖家|商家|对方)?发货|(?:买家)?(?:确认)?收货)")
 private val refundedState = Regex("已(?:全额|部分)?退款|退款成功|退款完成|已退还|已退回|已原路退回")
 private val accountMoves = Regex("信用卡还款|花呗还款|零钱提现|零钱充值|零钱通转[入出]|余额宝转[入出]|余额提现|余额充值")
 private val neutral = setOf("/", "不计收支", "不计入收支", "中性", "其他")
 private fun isRefundState(state: String) = refundedState.containsMatchIn(state)
 
-private fun classify(flow: String, kind: String, state: String, item: String): EntryType? {
+private fun classify(source: SourceType, flow: String, kind: String, state: String, item: String): EntryType? {
     if (unpaid.containsMatchIn(state)) return null
-    if (!settled.containsMatchIn(state) && !isRefundState(state)) throw InvalidRow("未确认交易状态")
+    // An Alipay buyer has paid into escrow before confirming delivery. The same fulfilment
+    // status on a seller's statement does not establish receipt of funds.
+    val paidOrder = source == SourceType.ALIPAY_BILL_IMPORT && flow == "支出" && awaitingFulfilment.matches(state)
+    if (!paidOrder && !settled.containsMatchIn(state) && !isRefundState(state)) throw InvalidRow("未确认交易状态")
     // A debit marked '已全额退款' is still the original purchase. A separate credit can be
     // neutral in Alipay or an income in WeChat and must not inflate ordinary income.
     if ((flow == "收入" || flow in neutral) &&

@@ -34,10 +34,37 @@ internal class Ingestion(
 ) {
     suspend fun ingest(draft: ParsedTransactionDraft): IngestOutcome {
         val d = ignore.apply(draft.checked())
-        val trade = d.sourceType.tradeKey(d.externalTradeNo, d.originalType ?: d.type)
-        val known = dao.known(d.fingerprint, trade)
-        if (known != null) return IngestOutcome.Skipped("已记录的来源或平台交易单号")
-        if (dao.waiting(d.fingerprint, trade) != null) return IngestOutcome.Skipped("已在待核对列表")
+        return existing(d.fingerprint, d.sourceType.tradeKey(d.externalTradeNo, d.originalType ?: d.type))
+            ?: record(d, dedup)
+    }
+
+    /** Reserve only new identities before matching. No second pass over the database is needed. */
+    suspend fun ingestAll(drafts: List<ParsedTransactionDraft>): List<IngestOutcome> {
+        val fingerprints = HashSet<String>()
+        val trades = HashSet<String>()
+        val rows = drafts.map { ignore.apply(it.checked()) }
+        val skipped = rows.map { d ->
+            val trade = d.sourceType.tradeKey(d.externalTradeNo, d.originalType ?: d.type)
+            if (d.fingerprint in fingerprints || (trade != null && trade in trades)) {
+                IngestOutcome.Skipped("批次内重复来源或平台交易单号")
+            } else existing(d.fingerprint, trade).also { prior ->
+                if (prior == null) {
+                    fingerprints.add(d.fingerprint)
+                    if (trade != null) trades.add(trade)
+                }
+            }
+        }
+        val engine = DefaultDeduplicationEngine(rows.filterIndexed { i, _ -> skipped[i] == null })
+        return rows.mapIndexed { i, d -> skipped[i] ?: record(d, engine) }
+    }
+
+    private suspend fun existing(fingerprint: String, trade: String?): IngestOutcome.Skipped? = when {
+        dao.known(fingerprint, trade) != null -> IngestOutcome.Skipped("已记录的来源或平台交易单号")
+        dao.waiting(fingerprint, trade) != null -> IngestOutcome.Skipped("已在待核对列表")
+        else -> null
+    }
+
+    private suspend fun record(d: ParsedTransactionDraft, engine: DeduplicationEngine): IngestOutcome {
         val fx = if (d.originalAmountMinor == 0L) {
             FxConversionResult(0, d.currency.defaultRateToCnyMicros, "zero-receipt")
         } else d.resolveFx(rates)
@@ -52,7 +79,7 @@ internal class Ingestion(
         val sources = entries.map { it.id }.chunked(500).flatMap { dao.sourcesFor(it) }.map { it.source }
         val keys = sources.map { DefaultDeduplicationEngine.pairFingerprint(it.fingerprint, d.fingerprint) }
         val kept = keys.chunked(500).flatMap { dao.kept(it) }.toSet()
-        return when (val decision = dedup.evaluate(d, entries, sources, kept, now)) {
+        return when (val decision = engine.evaluate(d, entries, sources, kept, now)) {
             is DedupDecision.AutoSkipDuplicate -> IngestOutcome.Skipped(decision.reason)
             is DedupDecision.AutoAttachSource -> {
                 attach(decision.matchedEntryId, d)
@@ -98,14 +125,22 @@ internal class Ingestion(
         val precise = channel.any(Char::isDigit) && !entry.accountName.any(Char::isDigit)
         val prefer = entry.accountName.isBlank() || (wallet && fromStore) ||
             (!(merchantApp && hasWallet) && (precise || (imported && !entry.accountName.any(Char::isDigit))))
-        val merchant = if (merchantApp && hasWallet) d.merchant else entry.merchant
+        // A display name that no longer matches any source may have been edited. Replace
+        // only an untouched fallback, or a wallet label with the actual shop on handoff.
+        val originalNames = previousSources.filter { it.rawMerchant == entry.merchant }
+        val placeholder = originalNames.any { it.rawMerchant == it.sourceType.fallbackMerchant() }
+        val shopDetail = merchantApp && hasWallet && !fromStore &&
+            originalNames.any { it.sourceType.isWalletCapture() }
+        val useIncomingName = d.merchant != d.sourceType.fallbackMerchant() &&
+            (shopDetail || (placeholder && (merchantApp || wallet || imported)))
         val note = if (merchantApp && hasWallet && d.note.isNotBlank()) {
             listOf(entry.note, d.note).filter { it.isNotBlank() }.distinct().joinToString(" · ")
         } else entry.note.ifBlank { d.note }
-        val revised = if (entry.needsCategoryReview && merchantApp) categories.categorize(d, rules) else null
+        val revised = if (entry.needsCategoryReview && useIncomingName) categories.categorize(d, rules) else null
         val updated = entry.copy(
             accountName = if (channel.isNotBlank() && prefer) channel else entry.accountName,
-            merchant = merchant, note = note, updatedAtEpochMs = now,
+            merchant = if (useIncomingName) d.merchant else entry.merchant,
+            note = note, updatedAtEpochMs = now,
             categoryId = revised?.categoryId ?: entry.categoryId,
             needsCategoryReview = revised?.needsReview ?: entry.needsCategoryReview,
         )

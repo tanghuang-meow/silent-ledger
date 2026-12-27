@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.CsvSource
 import org.junit.jupiter.params.provider.EnumSource
 import org.junit.jupiter.params.provider.ValueSource
 
@@ -207,6 +208,55 @@ class DeduplicationTest {
         val unknown = entry.copy(merchant = "未知商户")
         val source = payment.copy(rawMerchant = unknown.merchant)
         review(decide(bill.copy(merchant = unknown.merchant), listOf(unknown), listOf(source)))
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+        "WECHAT_ACCESSIBILITY,WECHAT_BILL_IMPORT,微信消费",
+        "ALIPAY_ACCESSIBILITY,ALIPAY_BILL_IMPORT,支付宝消费",
+    )
+    fun walletWithoutMerchantPairsWithOneNamedStatementInEitherOrder(
+        wallet: SourceType, statement: SourceType, label: String,
+    ) {
+        val capture = payment.copy(sourceType = wallet, rawMerchant = label)
+        val imported = payment.copy(sourceType = statement, externalTradeNo = "A1")
+        for (offset in listOf(-120_000L, 0L, 120_000L)) {
+            val incoming = bill.copy(sourceType = statement, occurredAtEpochMs = time + offset, merchant = "真实店名")
+            val screen = incoming.copy(sourceType = wallet, merchant = label, externalTradeNo = null)
+            assertEquals(entry.id, attached(decide(incoming, listOf(entry.copy(merchant = label)), listOf(capture))))
+            assertEquals(entry.id, attached(decide(screen, listOf(entry), listOf(imported))))
+        }
+    }
+
+    @Test fun fallbackCannotBypassPlatformTimeCardOrKeptBothChecks() {
+        val saved = entry.copy(merchant = "微信消费")
+        val captured = payment.copy(rawMerchant = saved.merchant)
+        for (incoming in listOf(
+            bill.copy(sourceType = SourceType.ALIPAY_BILL_IMPORT),
+            bill.copy(occurredAtEpochMs = time + 120_001),
+            bill.copy(paymentChannel = "银行卡(0001)"),
+            bill.copy(merchant = "未知商户"),
+            bill.copy(merchant = "微信消费"),
+        )) review(decide(incoming, listOf(saved), listOf(captured)))
+        val pair = DefaultDeduplicationEngine.pairFingerprint(bill.fingerprint, captured.fingerprint)
+        assertEquals(DedupDecision.InsertAsNew, decide(bill, listOf(saved), listOf(captured), setOf(pair)))
+        review(decide(bill, listOf(saved), listOf(captured.copy(rawMerchant = "支付宝消费"))))
+        review(decide(bill, listOf(saved), listOf(captured.copy(sourceType = SourceType.MEITUAN_ACCESSIBILITY))))
+        review(decide(bill.copy(type = EntryType.REFUND), listOf(saved.copy(type = EntryType.REFUND)), listOf(captured)))
+        review(decide(bill.copy(currency = CurrencyCode.USD), listOf(saved.copy(currency = CurrencyCode.USD)), listOf(captured)))
+    }
+
+    @Test fun fallbackRequiresOneEligibleWalletCaptureRegardlessOfRowOrder() {
+        val saved = entry.copy(merchant = "微信消费")
+        val captured = payment.copy(rawMerchant = saved.merchant)
+        val other = entry.copy(id = "other", merchant = "另一家店")
+        val second = payment.copy(id = "second", entryId = other.id, rawMerchant = other.merchant, fingerprint = "second")
+        for (rows in listOf(listOf(saved, other), listOf(other, saved))) {
+            val candidate = review(decide(bill, rows, listOf(captured, second)))
+            assertTrue(candidate.reasons.any { "多笔" in it })
+            val bothUnknown = second.copy(rawMerchant = "微信消费")
+            review(decide(bill, rows, listOf(captured, bothUnknown)))
+        }
     }
 
     @Test

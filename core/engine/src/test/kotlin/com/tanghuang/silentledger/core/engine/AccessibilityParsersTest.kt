@@ -107,19 +107,20 @@ class AccessibilityParsersTest {
     }
 
     @Test
-    fun requiresAnIndependentCompletionButtonAndActualSuccess() {
-        assertNull(parser.parse(screen("支付成功", "¥32.50", "小南面馆")))
+    fun quickPaymentDoesNotRequireAButtonButStillRequiresUnambiguousSuccess() {
+        assertEquals("小南面馆", parser.parse(screen("支付成功", "¥32.50", "小南面馆"))?.merchant)
         assertNull(parser.parse(screen("支付成功后可领取", "¥32.50", "小南面馆", "完成")))
         assertNull(parser.parse(screen("支付成功", "¥32.50", "小南面馆", "未完成")))
         assertNull(parser.parse(screen("支付成功", "退款成功", "¥32.50", "小南面馆", "完成")))
     }
 
     @Test
-    fun rejectsIncompleteAndLoadingStates() {
+    fun missingAmountStillRejectsButMissingMerchantUsesThePlatform() {
         assertNull(parser.parse(screen("支付成功", "小南面馆", "完成")))
-        assertNull(parser.parse(screen("支付成功", "¥32.50", "付款方式", "零钱", "完成")))
-        assertNull(parser.parse(screen("支付成功", "¥32.50", "收款方：加载中", "完成")))
-        assertNull(parser.parse(screen("支付成功", "实付", "24.50", "付款方式", "花呗", "完成")))
+        assertEquals("微信消费", parser.parse(screen("支付成功", "¥32.50", "付款方式", "零钱", "完成"))?.merchant)
+        assertEquals("微信消费", parser.parse(screen("支付成功", "¥32.50", "收款方：加载中", "完成"))?.merchant)
+        assertEquals("微信消费", parser.parse(screen("支付成功", "实付", "24.50", "付款方式", "花呗", "完成"))?.merchant)
+        assertNull(parser.parse(screen("退款成功", "¥32.50", "付款方式", "零钱", "完成")))
     }
 
     @Test

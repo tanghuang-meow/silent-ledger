@@ -18,6 +18,26 @@ interface AccessibilityScreenParser {
     fun parse(snapshot: ScreenSnapshot): ParsedTransactionDraft?
 }
 
+/**
+ * A single frame, before session debounce or storage. Only [reason], [extractedHeading] and
+ * [nodeCount] are suitable for copying to a diagnostic report. Never log a draft or a screen.
+ */
+data class ParseDiagnostic(
+    val draft: ParsedTransactionDraft?,
+    val reason: String,
+    val extractedHeading: String?,
+    val extractedAmountFen: Long?,
+    val extractedMerchant: String?,
+    val nodeCount: Int,
+) {
+    override fun toString(): String = "ParseDiagnostic(reason=$reason, heading=$extractedHeading, nodes=$nodeCount)"
+}
+
+/** Runs the same stateless parsing path used by [CompositeAccessibilityParser]. */
+object AccessibilityParseDiagnostics {
+    fun diagnose(snapshot: ScreenSnapshot): ParseDiagnostic = snapshot.diagnoseReceipt()
+}
+
 interface OverseasSmsParser {
     fun parse(sender: String, body: String, receivedAtEpochMs: Long): ParsedTransactionDraft?
 }

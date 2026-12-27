@@ -215,11 +215,55 @@ class OfficialBillCsvParserTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = ["交易关闭", "待付款", "等待买家付款", "等待付款", "交易失败", "支付失败", "未支付", "已取消", "退款中"])
+    @ValueSource(strings = [
+        "等待确认收货", "待确认收货", "等待收货", "待收货", "等待买家确认收货", "等待发货", "待发货",
+        "等待卖家发货", "等待商家发货", "等待对方发货", "卖家已发货", "商家已发货", "等待\t确认 收货",
+        "等待卖家发货（买家已付款）", "卖家已发货，等待买家确认收货",
+    ])
+    fun alipayPaidOrderKeepsItsIdentityAfterDelivery(state: String) {
+        val order = "$time,日用百货,示例淘宝店,/,笔记本,支出,19.90,银行卡,交易成功,000123,M02,,"
+        val before = parse("$alipay\n" + order.replace("交易成功", state))
+        assertEquals(0, before.skippedRows)
+        assertTrue(before.warnings.isEmpty())
+        val expense = before.drafts.single()
+        assertEquals(EntryType.EXPENSE, expense.type)
+        assertEquals(1990L, expense.originalAmountMinor)
+        assertEquals("000123", expense.externalTradeNo)
+        val confirmed = parse("$alipay\n$order").drafts.single()
+        assertEquals(confirmed.fingerprint, expense.fingerprint)
+    }
+
+    @Test
+    fun refundCanReferenceAnOrderBeforeDelivery() {
+        val order = aliPurchase.replace("交易成功", "等待确认收货")
+        val (credit, debit) = parse("$alipay\n$aliRefund\n$order").drafts
+        assertEquals(EntryType.REFUND, credit.type)
+        assertEquals("A01", credit.relatedExternalTradeNo)
+        assertEquals(debit.externalTradeNo, credit.relatedExternalTradeNo)
+        assertNotEquals(debit.fingerprint, credit.fingerprint)
+    }
+
+    @Test
+    fun awaitingDeliveryAloneCannotCreateSellerIncomeOrOtherPlatformPayments() {
+        val order = aliPurchase.replace("交易成功", "等待确认收货")
+        for (direction in listOf("收入", "不计收支", "/")) {
+            assertRejected(("$alipay\n" + order.replace("支出", direction)).toByteArray())
+        }
+        assertRejected(("$wechat\n" + purchase.replace("支付成功", "待发货")).toByteArray())
+        assertRejected(("$alipay\n" + order.replace("等待确认收货", "待发货状态待核实")).toByteArray())
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = [
+        "交易关闭", "待付款", "等待买家付款", "等待付款", "交易失败", "支付失败", "未支付", "已取消", "退款中",
+        "待支付", "失败", "等待买家支付", "已下单待付款", "待发货（交易关闭）", "等待确认收货-扣款失败",
+        "卖家已发货（货到付款）", "商家已发货-等待买家支付", "下单成功等待买家付款", "支付未成功", "付款未完成",
+    ])
     fun unsettledRecordsAreSkipped(state: String) {
         val result = parse("$alipay\n" + aliPurchase.replace("交易成功", state))
         assertEquals(1, result.skippedRows)
         assertTrue(result.drafts.isEmpty())
+        assertTrue(result.warnings.isEmpty())
     }
 
     @Test
