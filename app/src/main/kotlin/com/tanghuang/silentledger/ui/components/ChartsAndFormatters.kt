@@ -82,14 +82,18 @@ fun formatOriginalMoney(amountMinor: Long, currency: CurrencyCode): String =
 
 fun formatEntryTime(epochMs: Long): String = SHORT_TIME_FORMAT.format(Date(epochMs))
 
-fun sourceBadgeLabel(type: SourceType): String = when (type) {
-    SourceType.WECHAT_ACCESSIBILITY -> "微信无障碍"
-    SourceType.ALIPAY_ACCESSIBILITY -> "支付宝无障碍"
-    SourceType.BANK_SMS_OVERSEAS -> "境外短信"
-    SourceType.WECHAT_BILL_IMPORT -> "微信账单"
-    SourceType.ALIPAY_BILL_IMPORT -> "支付宝账单"
-    SourceType.MANUAL -> "手动"
-    SourceType.RECURRING -> "周期"
+fun sourceBadgeLabel(type: SourceType): String = when (type.name) {
+    "WECHAT_ACCESSIBILITY" -> "微信无障碍"
+    "ALIPAY_ACCESSIBILITY" -> "支付宝无障碍"
+    "JD_ACCESSIBILITY" -> "京东无障碍"
+    "MEITUAN_ACCESSIBILITY" -> "美团无障碍"
+    "DOUYIN_ACCESSIBILITY" -> "抖音无障碍"
+    "BANK_SMS_OVERSEAS" -> "境外短信"
+    "WECHAT_BILL_IMPORT" -> "微信账单"
+    "ALIPAY_BILL_IMPORT" -> "支付宝账单"
+    "MANUAL" -> "手动"
+    "RECURRING" -> "周期"
+    else -> type.name
 }
 
 @Composable
