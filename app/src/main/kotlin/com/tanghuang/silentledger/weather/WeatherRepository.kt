@@ -1,8 +1,19 @@
 package com.tanghuang.silentledger.weather
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
+import android.content.pm.PackageManager
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationManager
+import android.os.Build
+import android.os.CancellationSignal
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -11,16 +22,34 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Calendar
+import java.util.Locale
+import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 /**
- * Privacy-first, zero-GPS local weather repository backed by Open-Meteo (no API key, no tracking).
- * Caches weather for 60 minutes locally and falls back cleanly to local clock day/night when offline.
+ * Local weather repository supporting:
+ * 1. Device coarse location (ACCESS_COARSE_LOCATION — network/cell city-level, low power) -> Open-Meteo + Geocoder
+ * 2. Manual city fallback when location permission is absent or user prefers manual city
+ * Caches weather for 60 minutes locally; ledger data never leaves the device.
  */
 class WeatherRepository(context: Context) {
 
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val json = Json { ignoreUnknownKeys = true }
+
+    fun hasLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+
+    fun loadLocationMode(): WeatherLocationMode {
+        val name = prefs.getString(KEY_LOCATION_MODE, null) ?: return WeatherLocationMode.DEVICE_LOCATION
+        return runCatching { WeatherLocationMode.valueOf(name) }.getOrDefault(WeatherLocationMode.DEVICE_LOCATION)
+    }
+
+    fun saveLocationMode(mode: WeatherLocationMode) {
+        prefs.edit().putString(KEY_LOCATION_MODE, mode.name).apply()
+    }
 
     fun loadSelectedCity(): CityOption {
         val raw = prefs.getString(KEY_CITY, null) ?: return BuiltinCities.defaultCity
@@ -32,8 +61,9 @@ class WeatherRepository(context: Context) {
     }
 
     fun loadThemeMode(): VisualThemeMode {
-        val name = prefs.getString(KEY_THEME_MODE, null) ?: return VisualThemeMode.AUTO_DAY_NIGHT
-        return runCatching { VisualThemeMode.valueOf(name) }.getOrDefault(VisualThemeMode.AUTO_DAY_NIGHT)
+        // Default to following the phone's system Dark Mode (v0.3+)
+        val name = prefs.getString(KEY_THEME_MODE, null) ?: return VisualThemeMode.FOLLOW_SYSTEM_DARK
+        return runCatching { VisualThemeMode.valueOf(name) }.getOrDefault(VisualThemeMode.FOLLOW_SYSTEM_DARK)
     }
 
     fun saveThemeMode(mode: VisualThemeMode) {
@@ -57,19 +87,43 @@ class WeatherRepository(context: Context) {
             isDaylight = isDay,
             fetchedAtEpochMs = 0L,
             isLiveFromNetwork = false,
+            fromDeviceLocation = false,
         )
     }
 
-    suspend fun refreshWeather(city: CityOption = loadSelectedCity(), force: Boolean = false): WeatherSnapshot {
+    suspend fun refreshWeather(
+        locationMode: WeatherLocationMode = loadLocationMode(),
+        manualCity: CityOption = loadSelectedCity(),
+        force: Boolean = false,
+    ): WeatherSnapshot {
         val cached = loadCachedSnapshot()
         val now = System.currentTimeMillis()
-        if (!force && cached.isLiveFromNetwork && cached.cityName == city.name && now - cached.fetchedAtEpochMs < CACHE_TTL_MS) {
+        val useDeviceLoc = locationMode == WeatherLocationMode.DEVICE_LOCATION && hasLocationPermission()
+
+        if (!force && cached.isLiveFromNetwork &&
+            cached.fromDeviceLocation == useDeviceLoc &&
+            (useDeviceLoc || cached.cityName == manualCity.name) &&
+            now - cached.fetchedAtEpochMs < CACHE_TTL_MS
+        ) {
             return cached
         }
 
         return withContext(Dispatchers.IO) {
+            val resolved: Pair<CityOption, Boolean> = if (useDeviceLoc) {
+                val loc = acquireCoarseLocation()
+                if (loc != null) {
+                    val name = reverseGeocodeCityName(loc.latitude, loc.longitude)
+                    CityOption(name, loc.latitude, loc.longitude) to true
+                } else {
+                    manualCity to false
+                }
+            } else {
+                manualCity to false
+            }
+
+            val (targetCity, fromLoc) = resolved
             val url = "https://api.open-meteo.com/v1/forecast" +
-                "?latitude=${city.latitude}&longitude=${city.longitude}" +
+                "?latitude=${targetCity.latitude}&longitude=${targetCity.longitude}" +
                 "&current=temperature_2m,weather_code,is_day" +
                 "&timezone=auto"
             val result = runCatching {
@@ -79,12 +133,13 @@ class WeatherRepository(context: Context) {
                 val isDay = current.isDay == 1
                 val condition = mapWmoCodeToCondition(current.weatherCode, isDay)
                 WeatherSnapshot(
-                    cityName = city.name,
+                    cityName = targetCity.name,
                     condition = condition,
                     temperatureC = current.temperature2m.roundToInt(),
                     isDaylight = isDay,
                     fetchedAtEpochMs = System.currentTimeMillis(),
                     isLiveFromNetwork = true,
+                    fromDeviceLocation = fromLoc,
                 )
             }.getOrNull()
 
@@ -92,9 +147,85 @@ class WeatherRepository(context: Context) {
                 prefs.edit().putString(KEY_WEATHER_CACHE, json.encodeToString(result)).apply()
                 result
             } else {
-                cached.copy(cityName = city.name, isDaylight = isLocalDaytimeNow())
+                cached.copy(
+                    cityName = targetCity.name,
+                    isDaylight = isLocalDaytimeNow(),
+                    fromDeviceLocation = fromLoc,
+                )
             }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun acquireCoarseLocation(): Location? {
+        if (!hasLocationPermission()) return null
+        val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+
+        val providers = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
+                add(LocationManager.FUSED_PROVIDER)
+            }
+            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                add(LocationManager.NETWORK_PROVIDER)
+            }
+            if (lm.isProviderEnabled(LocationManager.PASSIVE_PROVIDER)) {
+                add(LocationManager.PASSIVE_PROVIDER)
+            }
+        }
+
+        // First try fast cached last known location if reasonably fresh (< 30 min)
+        val bestLast = providers
+            .mapNotNull { provider -> runCatching { lm.getLastKnownLocation(provider) }.getOrNull() }
+            .maxByOrNull { it.time }
+
+        if (bestLast != null && System.currentTimeMillis() - bestLast.time < 30L * 60L * 1000L) {
+            return bestLast
+        }
+
+        // On API 30+, request a fresh single coarse location fix with a 4s timeout
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val activeProvider = providers.firstOrNull { it != LocationManager.PASSIVE_PROVIDER }
+            if (activeProvider != null) {
+                val fresh = withTimeoutOrNull(4_000L) {
+                    suspendCancellableCoroutine<Location?> { cont ->
+                        val signal = CancellationSignal()
+                        cont.invokeOnCancellation { signal.cancel() }
+                        runCatching {
+                            lm.getCurrentLocation(
+                                activeProvider,
+                                signal,
+                                appContext.mainExecutor,
+                            ) { loc ->
+                                if (cont.isActive) cont.resume(loc)
+                            }
+                        }.onFailure {
+                            if (cont.isActive) cont.resume(null)
+                        }
+                    }
+                }
+                if (fresh != null) return fresh
+            }
+        }
+        return bestLast
+    }
+
+    @Suppress("DEPRECATION")
+    private fun reverseGeocodeCityName(lat: Double, lon: Double): String {
+        if (!Geocoder.isPresent()) return "当前位置"
+        return runCatching {
+            val geocoder = Geocoder(appContext, Locale.CHINA)
+            val list = geocoder.getFromLocation(lat, lon, 1)
+            val addr = list?.firstOrNull()
+            val city = addr?.locality?.removeSuffix("市")
+            val district = addr?.subLocality
+            val admin = addr?.adminArea?.removeSuffix("省")?.removeSuffix("市")
+            when {
+                !city.isNullOrBlank() && !district.isNullOrBlank() && district != city -> "$city·$district"
+                !city.isNullOrBlank() -> city
+                !admin.isNullOrBlank() -> admin
+                else -> "当前位置"
+            }
+        }.getOrDefault("当前位置")
     }
 
     suspend fun searchCity(query: String): List<CityOption> {
@@ -139,7 +270,8 @@ class WeatherRepository(context: Context) {
         private const val PREFS_NAME = "silent_ledger_weather_prefs"
         private const val KEY_CITY = "selected_city_json"
         private const val KEY_WEATHER_CACHE = "weather_snapshot_json"
-        private const val KEY_THEME_MODE = "visual_theme_mode"
+        private const val KEY_THEME_MODE = "visual_theme_mode_v2"
+        private const val KEY_LOCATION_MODE = "weather_location_mode"
         private const val CACHE_TTL_MS = 60L * 60L * 1000L
 
         fun isLocalDaytimeNow(): Boolean {

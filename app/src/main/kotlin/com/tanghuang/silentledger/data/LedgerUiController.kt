@@ -23,6 +23,7 @@ import com.tanghuang.silentledger.util.VivoSystemHelper
 import com.tanghuang.silentledger.weather.CityOption
 import com.tanghuang.silentledger.weather.VisualThemeMode
 import com.tanghuang.silentledger.weather.WeatherCondition
+import com.tanghuang.silentledger.weather.WeatherLocationMode
 import com.tanghuang.silentledger.weather.WeatherRepository
 import com.tanghuang.silentledger.weather.WeatherSnapshot
 import kotlinx.coroutines.CoroutineScope
@@ -66,6 +67,8 @@ data class SilentLedgerUiState(
     val fixedExpenses: List<FixedExpenseItem> = emptyList(),
     val metrics: MonthlyDashboardMetrics,
     val weather: WeatherSnapshot,
+    val weatherLocationMode: WeatherLocationMode,
+    val hasLocationPermission: Boolean,
     val selectedCity: CityOption,
     val themeMode: VisualThemeMode,
     val previewWeatherOverride: WeatherCondition? = null,
@@ -81,6 +84,8 @@ data class SilentLedgerUiState(
 
 private data class LocalPrefsState(
     val weather: WeatherSnapshot,
+    val weatherLocationMode: WeatherLocationMode,
+    val hasLocationPermission: Boolean,
     val selectedCity: CityOption,
     val themeMode: VisualThemeMode,
     val previewWeatherOverride: WeatherCondition? = null,
@@ -120,6 +125,8 @@ class LedgerUiController(
     private val localPrefs = MutableStateFlow(
         LocalPrefsState(
             weather = weatherRepo.loadCachedSnapshot(),
+            weatherLocationMode = weatherRepo.loadLocationMode(),
+            hasLocationPermission = weatherRepo.hasLocationPermission(),
             selectedCity = weatherRepo.loadSelectedCity(),
             themeMode = weatherRepo.loadThemeMode(),
             vivoHealth = VivoSystemHelper.inspectStatus(appContext),
@@ -132,6 +139,8 @@ class LedgerUiController(
             selectedMonth = initialPeriod.monthValue,
             metrics = analyticsEngine.monthly(emptyList(), initialPeriod.year, initialPeriod.monthValue),
             weather = localPrefs.value.weather,
+            weatherLocationMode = localPrefs.value.weatherLocationMode,
+            hasLocationPermission = localPrefs.value.hasLocationPermission,
             selectedCity = localPrefs.value.selectedCity,
             themeMode = localPrefs.value.themeMode,
             vivoHealth = localPrefs.value.vivoHealth,
@@ -198,6 +207,8 @@ class LedgerUiController(
                     fixedExpenses = db.fixedExpenses,
                     metrics = db.metrics,
                     weather = prefs.weather,
+                    weatherLocationMode = prefs.weatherLocationMode,
+                    hasLocationPermission = prefs.hasLocationPermission,
                     selectedCity = prefs.selectedCity,
                     themeMode = prefs.themeMode,
                     previewWeatherOverride = prefs.previewWeatherOverride,
@@ -219,20 +230,53 @@ class LedgerUiController(
         repository.observeSourcesForEntry(entryId)
 
     fun refreshVivoHealth() {
-        localPrefs.update { it.copy(vivoHealth = VivoSystemHelper.inspectStatus(appContext)) }
+        localPrefs.update {
+            it.copy(
+                vivoHealth = VivoSystemHelper.inspectStatus(appContext),
+                hasLocationPermission = weatherRepo.hasLocationPermission(),
+            )
+        }
+    }
+
+    fun setWeatherLocationMode(mode: WeatherLocationMode) {
+        weatherRepo.saveLocationMode(mode)
+        localPrefs.update {
+            it.copy(
+                weatherLocationMode = mode,
+                hasLocationPermission = weatherRepo.hasLocationPermission(),
+                previewWeatherOverride = null,
+            )
+        }
+        refreshWeather(force = true)
+    }
+
+    fun onLocationPermissionUpdated() {
+        val granted = weatherRepo.hasLocationPermission()
+        localPrefs.update { it.copy(hasLocationPermission = granted) }
+        if (granted) {
+            weatherRepo.saveLocationMode(WeatherLocationMode.DEVICE_LOCATION)
+            localPrefs.update { it.copy(weatherLocationMode = WeatherLocationMode.DEVICE_LOCATION) }
+            refreshWeather(force = true)
+        }
     }
 
     fun refreshWeather(force: Boolean = true) {
         scope.launch {
             localPrefs.update { it.copy(isRefreshingWeather = true) }
-            val updated = weatherRepo.refreshWeather(localPrefs.value.selectedCity, force = force)
+            val updated = weatherRepo.refreshWeather(
+                locationMode = localPrefs.value.weatherLocationMode,
+                manualCity = localPrefs.value.selectedCity,
+                force = force,
+            )
             localPrefs.update {
                 it.copy(
                     weather = updated,
+                    hasLocationPermission = weatherRepo.hasLocationPermission(),
                     isRefreshingWeather = false,
                     previewWeatherOverride = null,
                     statusBannerMessage = if (force && updated.isLiveFromNetwork) {
-                        "已更新 ${updated.cityName} 实况：${updated.condition.labelZh} ${updated.temperatureC}°C"
+                        val sourceLabel = if (updated.fromDeviceLocation) "定位实况" else "实况"
+                        "已更新 ${updated.cityName} $sourceLabel：${updated.condition.labelZh} ${updated.temperatureC}°C"
                     } else {
                         it.statusBannerMessage
                     },
@@ -243,7 +287,14 @@ class LedgerUiController(
 
     fun selectCity(city: CityOption) {
         weatherRepo.saveSelectedCity(city)
-        localPrefs.update { it.copy(selectedCity = city, previewWeatherOverride = null) }
+        weatherRepo.saveLocationMode(WeatherLocationMode.MANUAL_CITY)
+        localPrefs.update {
+            it.copy(
+                selectedCity = city,
+                weatherLocationMode = WeatherLocationMode.MANUAL_CITY,
+                previewWeatherOverride = null,
+            )
+        }
         refreshWeather(force = true)
     }
 

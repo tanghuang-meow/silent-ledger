@@ -1,7 +1,11 @@
 package com.tanghuang.silentledger.ui.screens
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -40,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tanghuang.silentledger.core.model.FixedExpenseItem
 import com.tanghuang.silentledger.data.SilentLedgerUiState
+import com.tanghuang.silentledger.service.CaptureDiagnostics
 import com.tanghuang.silentledger.ui.components.formatCnyFen
 import com.tanghuang.silentledger.ui.theme.AdaptiveSurfaceCard
 import com.tanghuang.silentledger.ui.theme.LocalSilentPalette
@@ -63,6 +69,7 @@ import com.tanghuang.silentledger.weather.BuiltinCities
 import com.tanghuang.silentledger.weather.CityOption
 import com.tanghuang.silentledger.weather.VisualThemeMode
 import com.tanghuang.silentledger.weather.WeatherCondition
+import com.tanghuang.silentledger.weather.WeatherLocationMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -72,6 +79,8 @@ import kotlinx.coroutines.withContext
 fun SettingsScreen(
     state: SilentLedgerUiState,
     onSelectThemeMode: (VisualThemeMode) -> Unit,
+    onSelectWeatherLocationMode: (WeatherLocationMode) -> Unit,
+    onLocationPermissionUpdated: () -> Unit,
     onSelectCity: (CityOption) -> Unit,
     onSearchCities: suspend (String) -> List<CityOption>,
     onRefreshWeather: () -> Unit,
@@ -100,6 +109,15 @@ fun SettingsScreen(
     ) {
         onRefreshVivoHealth()
     }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        onLocationPermissionUpdated()
+    }
+
+    val diagEnabled by CaptureDiagnostics.enabled.collectAsState()
+    val diagEntries by CaptureDiagnostics.entries.collectAsState()
 
     val backupExportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
@@ -177,8 +195,12 @@ fun SettingsScreen(
                             color = palette.textPrimary,
                         )
                         Text(
-                            text = "当前城市：${state.selectedCity.name} · ${state.weather.condition.labelZh} ${state.weather.temperatureC}°C" +
-                                if (state.weather.isLiveFromNetwork) "（实况）" else "（离线兜底）",
+                            text = "当前：${state.weather.cityName} · ${state.weather.condition.labelZh} ${state.weather.temperatureC}°C" +
+                                when {
+                                    state.weather.fromDeviceLocation && state.weather.isLiveFromNetwork -> "（定位实况）"
+                                    state.weather.isLiveFromNetwork -> "（手动城市实况）"
+                                    else -> "（离线兜底）"
+                                },
                             fontSize = 12.sp,
                             color = palette.textSecondary,
                         )
@@ -190,6 +212,27 @@ fun SettingsScreen(
                         IconButton(onClick = onRefreshWeather, enabled = !state.isRefreshingWeather) {
                             Icon(Icons.Rounded.Refresh, contentDescription = "刷新天气", tint = palette.textPrimary)
                         }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    WeatherLocationMode.entries.forEach { locMode ->
+                        FilterChip(
+                            selected = state.weatherLocationMode == locMode,
+                            onClick = { onSelectWeatherLocationMode(locMode) },
+                            label = { Text(locMode.labelZh, fontSize = 11.sp) },
+                        )
+                    }
+                }
+
+                if (state.weatherLocationMode == WeatherLocationMode.DEVICE_LOCATION && !state.hasLocationPermission) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { locationPermissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("授权定位获取当前天气（仅粗略城市级）", fontSize = 12.sp)
                     }
                 }
 
@@ -380,6 +423,84 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.height(8.dp))
                 TextButton(onClick = onSeedSampleData, modifier = Modifier.fillMaxWidth()) {
                     Text("写入体验测试样例（测试图表 / 双来源合并 / 外币 / 退款冲减）", fontSize = 11.sp)
+                }
+            }
+        }
+
+        // 5. Opt-in RAM-only Capture Diagnostics (default OFF)
+        item {
+            AdaptiveSurfaceCard(secondary = true) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "真机抓单诊断（仅存内存，默认关闭）",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textPrimary,
+                        )
+                        Text(
+                            text = "开启后临时记录最近 15 次支付页脱敏摘要（6 位以上数字已打码），不落盘不联网；关闭即清空。",
+                            fontSize = 11.sp,
+                            color = palette.textMuted,
+                        )
+                    }
+                    Switch(
+                        checked = diagEnabled,
+                        onCheckedChange = { CaptureDiagnostics.setEnabled(it) },
+                    )
+                }
+
+                if (diagEnabled) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("SilentLedger诊断", CaptureDiagnostics.formatShareableSummary()))
+                                Toast.makeText(context, "已复制脱敏诊断摘要", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("复制脱敏诊断", fontSize = 12.sp)
+                        }
+                        OutlinedButton(onClick = { CaptureDiagnostics.clear() }) {
+                            Text("清空", fontSize = 12.sp)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    if (diagEntries.isEmpty()) {
+                        Text(
+                            text = "暂无诊断记录。请保持开关开启，去微信/支付宝/美团完成一次小额支付后回来查看。",
+                            fontSize = 11.sp,
+                            color = palette.textMuted,
+                        )
+                    } else {
+                        diagEntries.take(8).forEachIndexed { idx, entry ->
+                            if (idx > 0) HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = palette.divider)
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "${entry.appLabel} (${entry.windowClass}) · ${entry.nodeCount}节点 · ${entry.outcome}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.textPrimary,
+                                )
+                                Text(
+                                    text = entry.sampleTexts.ifBlank { "(无可读文本)" },
+                                    fontSize = 10.sp,
+                                    color = palette.textMuted,
+                                    maxLines = 2,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

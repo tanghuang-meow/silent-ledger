@@ -5,12 +5,13 @@
         android:name="android.hardware.telephony"
         android:required="false" />
 
-    <!-- Strictly minimal permissions:
+    <!-- Minimal permissions:
          - RECEIVE_SMS: overseas bank transaction SMS parsing only
-         - INTERNET: optional read-only Open-Meteo city weather fetch (ledger data stays 100% local)
-         NO notification listener, NO floating window, NO GPS location permission -->
+         - INTERNET + ACCESS_COARSE_LOCATION: optional city-level live local weather (ledger data stays 100% local)
+         NO notification listener, NO floating window -->
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <application
         android:name=".SilentLedgerApplication"

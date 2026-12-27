@@ -50,7 +50,12 @@ val LocalSilentPalette = staticCompositionLocalOf<SilentPalette> {
     buildSilentPalette(WeatherCondition.RAIN, isNightNocturne = false)
 }
 
-fun resolveIsNightNocturne(mode: VisualThemeMode, isDaylight: Boolean): Boolean = when (mode) {
+fun resolveIsNightNocturne(
+    mode: VisualThemeMode,
+    isSystemDark: Boolean,
+    isDaylight: Boolean,
+): Boolean = when (mode) {
+    VisualThemeMode.FOLLOW_SYSTEM_DARK -> isSystemDark
     VisualThemeMode.AUTO_DAY_NIGHT -> !isDaylight
     VisualThemeMode.FORCE_DAY_GLASS -> false
     VisualThemeMode.FORCE_NIGHT_NOCTURNE -> true

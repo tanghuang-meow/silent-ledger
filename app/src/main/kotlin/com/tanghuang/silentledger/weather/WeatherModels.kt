@@ -10,8 +10,14 @@ enum class WeatherCondition(val labelZh: String) {
     CLEAR_NIGHT("晴夜"),
 }
 
+enum class WeatherLocationMode(val labelZh: String) {
+    DEVICE_LOCATION("自动定位当前城市"),
+    MANUAL_CITY("手动指定城市"),
+}
+
 enum class VisualThemeMode(val labelZh: String, val subtitleZh: String) {
-    AUTO_DAY_NIGHT("自动昼夜（白 A / 夜 C）", "白天晴窗毛玻璃 · 夜晚暗调微光"),
+    FOLLOW_SYSTEM_DARK("跟随手机深色模式（浅 A / 深 C）", "浅色模式晴窗毛玻璃 · 深色模式暗调微光"),
+    AUTO_DAY_NIGHT("按昼夜自动切换（白 A / 夜 C）", "白天晴窗毛玻璃 · 夜晚暗调微光"),
     FORCE_DAY_GLASS("始终 · 晴窗毛玻璃 (A)", "全屏通透天气画布 + 磨砂卡片"),
     FORCE_NIGHT_NOCTURNE("始终 · 暗调微光 (C)", "OLED 深邃暗底 + 顶部微光天景"),
 }
@@ -31,11 +37,13 @@ data class WeatherSnapshot(
     val isDaylight: Boolean,
     val fetchedAtEpochMs: Long,
     val isLiveFromNetwork: Boolean = false,
+    val fromDeviceLocation: Boolean = false,
 )
 
 object BuiltinCities {
     val presets: List<CityOption> = listOf(
         CityOption("上海", 31.2304, 121.4737),
+        CityOption("南通", 31.9802, 120.8943),
         CityOption("北京", 39.9042, 116.4074),
         CityOption("深圳", 22.5431, 114.0579),
         CityOption("广州", 23.1291, 113.2644),

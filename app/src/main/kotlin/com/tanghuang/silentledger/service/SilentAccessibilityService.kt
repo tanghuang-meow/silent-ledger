@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.tanghuang.silentledger.SilentLedgerApplication
 import com.tanghuang.silentledger.core.engine.AccessibilitySessionDebouncer
 import com.tanghuang.silentledger.core.model.ScreenSnapshot
@@ -20,12 +21,13 @@ import kotlinx.coroutines.launch
 /**
  * Silent, zero-overlay AccessibilityService scoped strictly to WeChat, Alipay, JD, Meituan, and Douyin.
  *
- * Lifecycle guarantees per core/README.md:
+ * Lifecycle guarantees per core/README.md + V0.3 real-device hardening:
  * - Single AccessibilitySessionDebouncer reused across service lifetime (never reset per frame,
  *   preserving the 45s cooldown table).
- * - Two consistent frames emit immediately; a single frame flushes after settleMs (500ms).
- * - New frames cancel prior flush timers; leaving supported payment apps cancels pending timers.
- * - Never persists or logs raw screen trees.
+ * - Multi-window resolution checks rootInActiveWindow, interactive application windows (catches
+ *   Alipay half-screen SDK payment sheets floating over Meituan/JD), and event.source ancestry.
+ * - SystemUI / IME / keyboard events do NOT prematurely cancel the 500ms flush timer.
+ * - Never persists or logs raw screen trees (CaptureDiagnostics is strictly opt-in and RAM-only).
  */
 class SilentAccessibilityService : AccessibilityService() {
 
@@ -41,17 +43,21 @@ class SilentAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString()
-        if (pkg == null || pkg !in SUPPORTED_PACKAGES) {
-            cancelPendingFlush()
+        if (event == null) return
+        val pkg = event.packageName?.toString() ?: return
+
+        if (pkg !in SUPPORTED_PACKAGES) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !isTransientSystemPackage(pkg)) {
+                cancelPendingFlush()
+            }
             return
         }
 
-        val root = rootInActiveWindow ?: return
+        val root = resolveRootForPackage(pkg, event) ?: return
         val capturedAt = System.currentTimeMillis()
         val windowClass = event.className?.toString()
-        val nodes = ArrayList<UiNodeSnapshot>(64)
-        collectNodes(root, nodes, maxNodes = 256)
+        val nodes = ArrayList<UiNodeSnapshot>(96)
+        collectNodes(root, nodes, maxNodes = MAX_COLLECTED_NODES)
         if (nodes.isEmpty()) return
 
         val snapshot = ScreenSnapshot(
@@ -61,6 +67,12 @@ class SilentAccessibilityService : AccessibilityService() {
             nodes = nodes,
         )
 
+        val rawTextsForDiag = if (CaptureDiagnostics.enabled.value) {
+            nodes.mapNotNull { it.text ?: it.contentDescription }
+        } else {
+            emptyList()
+        }
+
         serviceScope.launch {
             pendingFlushJob?.cancel()
             pendingFlushJob = null
@@ -68,7 +80,26 @@ class SilentAccessibilityService : AccessibilityService() {
             val emitted = debouncer.offer(snapshot)
             if (emitted != null) {
                 runCatching { repository.ingestDraft(emitted) }
+                if (CaptureDiagnostics.enabled.value) {
+                    CaptureDiagnostics.record(
+                        packageName = pkg,
+                        windowClass = windowClass,
+                        nodeCount = nodes.size,
+                        outcome = "已入账:${emitted.merchant} ¥${emitted.originalAmountMinor / 100.0}",
+                        rawTexts = rawTextsForDiag,
+                    )
+                }
                 return@launch
+            }
+
+            if (CaptureDiagnostics.enabled.value) {
+                CaptureDiagnostics.record(
+                    packageName = pkg,
+                    windowClass = windowClass,
+                    nodeCount = nodes.size,
+                    outcome = "待稳定或已忽略",
+                    rawTexts = rawTextsForDiag,
+                )
             }
 
             pendingFlushJob = serviceScope.launch {
@@ -76,6 +107,15 @@ class SilentAccessibilityService : AccessibilityService() {
                 val flushed = debouncer.flush(System.currentTimeMillis())
                 if (flushed != null) {
                     runCatching { repository.ingestDraft(flushed) }
+                    if (CaptureDiagnostics.enabled.value) {
+                        CaptureDiagnostics.record(
+                            packageName = pkg,
+                            windowClass = windowClass,
+                            nodeCount = nodes.size,
+                            outcome = "稳态入账:${flushed.merchant} ¥${flushed.originalAmountMinor / 100.0}",
+                            rawTexts = rawTextsForDiag,
+                        )
+                    }
                 }
             }
         }
@@ -96,6 +136,48 @@ class SilentAccessibilityService : AccessibilityService() {
             pendingFlushJob?.cancel()
             pendingFlushJob = null
         }
+    }
+
+    private fun isTransientSystemPackage(pkg: String): Boolean {
+        val lower = pkg.lowercase()
+        return lower == "com.android.systemui" ||
+            lower.contains("inputmethod") ||
+            lower.contains("keyboard") ||
+            lower.contains("secime") ||
+            lower.contains("vivo.ime") ||
+            lower.contains("sogou") ||
+            lower.contains("baidu.input") ||
+            lower.contains("iflytek")
+    }
+
+    private fun resolveRootForPackage(pkg: String, event: AccessibilityEvent): AccessibilityNodeInfo? {
+        // 1. Direct active window if it belongs to the target package
+        val active = rootInActiveWindow
+        if (active != null && active.packageName?.toString() == pkg) {
+            return active
+        }
+
+        // 2. Scan interactive windows (highest layer first) to catch half-screen payment sheets (e.g., Alipay over Meituan)
+        val appWindows = runCatching { windows }.getOrNull()
+        if (!appWindows.isNullOrEmpty()) {
+            val matchingRoot = appWindows
+                .asSequence()
+                .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .sortedByDescending { it.layer }
+                .mapNotNull { it.root }
+                .firstOrNull { it.packageName?.toString() == pkg }
+            if (matchingRoot != null) return matchingRoot
+        }
+
+        // 3. Fallback: walk up from event.source to its window root
+        var node = event.source
+        var steps = 0
+        while (node != null && steps < 24) {
+            val parent = node.parent ?: break
+            node = parent
+            steps++
+        }
+        return node?.takeIf { it.packageName?.toString() == pkg } ?: active
     }
 
     private fun collectNodes(
@@ -131,6 +213,8 @@ class SilentAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val MAX_COLLECTED_NODES = 480
+
         const val WECHAT_PACKAGE = "com.tencent.mm"
         const val ALIPAY_PACKAGE = "com.eg.android.AlipayGphone"
         const val JD_PACKAGE = "com.jingdong.app.mall"
