@@ -443,7 +443,7 @@ fun SettingsScreen(
                             color = palette.textPrimary,
                         )
                         Text(
-                            text = "开启后临时记录最近 15 次支付页脱敏摘要（6 位以上数字已打码），不落盘不联网；关闭即清空。",
+                            text = "开启后临时记录最近 15 次解析原因与白名单标题（不含金额、商户或任何屏幕原文），不落盘不联网；关闭即清空。",
                             fontSize = 11.sp,
                             color = palette.textMuted,
                         )
@@ -487,13 +487,13 @@ fun SettingsScreen(
                             if (idx > 0) HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = palette.divider)
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = "${entry.appLabel} (${entry.windowClass}) · ${entry.nodeCount}节点 · ${entry.outcome}",
+                                    text = "${entry.appLabel} (${entry.windowClass}) · ${entry.nodeCount}节点 · ${entry.stage}",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = palette.textPrimary,
                                 )
                                 Text(
-                                    text = entry.sampleTexts.ifBlank { "(无可读文本)" },
+                                    text = "原因：${entry.reason} · 标题：${entry.heading}",
                                     fontSize = 10.sp,
                                     color = palette.textMuted,
                                     maxLines = 2,

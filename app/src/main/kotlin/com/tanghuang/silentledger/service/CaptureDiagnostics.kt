@@ -12,13 +12,17 @@ data class CaptureDiagEntry(
     val appLabel: String,
     val windowClass: String,
     val nodeCount: Int,
-    val outcome: String,
-    val sampleTexts: String,
+    val reason: String,
+    val heading: String,
+    val stage: String,
 )
 
 /**
  * Strictly opt-in, RAM-only ring buffer for on-device capture troubleshooting.
- * Disabled by default; never writes to disk or network; redacts long digits/IDs.
+ * Follows core/README.md privacy rules:
+ * - Disabled by default; cleared immediately when turned off.
+ * - Never stores or formats amounts, merchants, drafts, or raw screen texts.
+ * - Never writes to disk or network.
  */
 object CaptureDiagnostics {
     private val _enabled = MutableStateFlow(false)
@@ -28,7 +32,6 @@ object CaptureDiagnostics {
     val entries: StateFlow<List<CaptureDiagEntry>> = _entries.asStateFlow()
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.CHINA)
-    private val sensitiveDigits = Regex("""\d{6,}""")
 
     fun setEnabled(on: Boolean) {
         _enabled.value = on
@@ -43,8 +46,9 @@ object CaptureDiagnostics {
         packageName: String,
         windowClass: String?,
         nodeCount: Int,
-        outcome: String,
-        rawTexts: List<String>,
+        reason: String,
+        heading: String?,
+        stage: String,
     ) {
         if (!_enabled.value) return
         val appLabel = when (packageName) {
@@ -56,23 +60,15 @@ object CaptureDiagnostics {
             SilentAccessibilityService.DOUYIN_PACKAGE -> "抖音"
             else -> packageName
         }
-        val redactedSample = rawTexts
-            .asSequence()
-            .map { it.trim().replace("\n", " ") }
-            .filter { it.isNotEmpty() }
-            .distinct()
-            .take(18)
-            .map { sensitiveDigits.replace(it, "******") }
-            .joinToString(" | ")
-            .take(360)
 
         val entry = CaptureDiagEntry(
             timestampMs = System.currentTimeMillis(),
             appLabel = appLabel,
             windowClass = windowClass?.substringAfterLast('.').orEmpty().ifBlank { "-" },
             nodeCount = nodeCount,
-            outcome = outcome,
-            sampleTexts = redactedSample,
+            reason = reason.ifBlank { "-" },
+            heading = heading.orEmpty().ifBlank { "-" },
+            stage = stage,
         )
         _entries.value = (listOf(entry) + _entries.value).take(15)
     }
@@ -80,8 +76,8 @@ object CaptureDiagnostics {
     fun formatShareableSummary(): String {
         val list = _entries.value
         if (list.isEmpty()) return "暂无诊断记录（请先开启诊断开关，再完成一次小额支付后返回查看）。"
-        return list.joinToString("\n\n") { e ->
-            "[${timeFmt.format(Date(e.timestampMs))}] ${e.appLabel} (${e.windowClass}) · ${e.nodeCount}节点 · ${e.outcome}\n文本: ${e.sampleTexts}"
+        return list.joinToString("\n") { e ->
+            "[${timeFmt.format(Date(e.timestampMs))}] ${e.appLabel} (${e.windowClass}) · ${e.nodeCount}节点 · 阶段:${e.stage} · 原因:${e.reason} · 标题:${e.heading}"
         }
     }
 }
