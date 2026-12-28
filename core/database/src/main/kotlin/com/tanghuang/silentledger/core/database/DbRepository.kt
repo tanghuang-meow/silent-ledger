@@ -121,10 +121,18 @@ class RoomLedgerRepository(
             val updated = requireNotNull(dao.entry(entryId)).entry.copy(
                 categoryId = categoryId, needsCategoryReview = false, updatedAtEpochMs = now,
             )
+            val original = updated.linkedEntryId
+            require(original == null || dao.entry(original)?.entry?.categoryId == categoryId) {
+                "已关联的退款跟随原消费分类，请修改原消费"
+            }
             dao.updateEntry(EntryRow(updated))
             if (updated.type == EntryType.EXPENSE) dao.categorizeRefunds(listOf(entryId), categoryId, now)
             if (createRulePattern != null) {
-                dao.saveRule(RuleRow(categories.fromEntry(updated, createRulePattern, now)))
+                val rule = categories.fromEntry(updated, createRulePattern, now)
+                dao.saveRule(RuleRow(rule.copy(
+                    createdAtEpochMs = dao.rule(rule.id)?.rule?.createdAtEpochMs ?: now,
+                    updatedAtEpochMs = now,
+                )))
             }
         }
     }

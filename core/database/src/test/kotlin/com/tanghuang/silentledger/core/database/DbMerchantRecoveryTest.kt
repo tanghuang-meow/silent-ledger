@@ -237,4 +237,13 @@ class DbMerchantRecoveryTest {
         assertTrue(ingestDrafts(listOf(other, store)).all { it is IngestOutcome.Skipped })
         assertTrue(observePendingDuplicates().first().isEmpty())
     }
+
+    @Test fun statementMustNotIgnoreTheOnlyKnownCardWhenItCameFromTheShoppingApp() = exercise {
+        val id = (ingestDraft(shop.copy(paymentChannel = "示例银行(9999)")) as IngestOutcome.Inserted).entryId
+        assertEquals(IngestOutcome.AttachedToExisting(id), ingestDraft(wallet))
+        val bill = statement.copy(merchant = shop.merchant, paymentChannel = "示例银行(1234)")
+        assertTrue(ingestDraft(bill) is IngestOutcome.QueuedDuplicate)
+        assertEquals(2, observeSourcesForEntry(id).first().size)
+        assertTrue(observePendingDuplicates().first().single().reasons.any { "尾号" in it })
+    }
 }

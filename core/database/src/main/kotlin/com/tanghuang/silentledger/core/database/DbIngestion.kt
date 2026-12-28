@@ -32,6 +32,8 @@ internal class Ingestion(
     private val now: Long,
     private val ignore: IgnoreRuleEngine,
 ) {
+    private val deferredRefunds = linkedSetOf<String>()
+    private var deferLinks = false
     private var mayHaveUnlinkedRefunds = true
 
     // In separate monthly exports a refund may carry the *purchase* ID in its
@@ -90,9 +92,17 @@ internal class Ingestion(
         }
         val fresh = rows.filterIndexed { i, _ -> skipped[i] == null }
         if (fresh.isEmpty()) return skipped.requireNoNulls()
-        mayHaveUnlinkedRefunds = fresh.any { it.type == EntryType.REFUND } || dao.hasUnresolvedRefunds()
+        // A refund may precede two purchases sharing the same merchant order. Only
+        // after all sources are inserted can we decide whether that order is unique.
+        mayHaveUnlinkedRefunds = dao.hasUnresolvedRefunds()
+        deferLinks = true
         val engine = DefaultDeduplicationEngine(fresh)
-        return rows.mapIndexed { i, d -> skipped[i] ?: record(d, engine) }
+        val results = rows.mapIndexed { i, d -> skipped[i] ?: record(d, engine) }
+        for (id in deferredRefunds) {
+            val refund = dao.entry(id)?.entry ?: continue
+            if (refund.linkedEntryId == null) tryLink(refund)
+        }
+        return results
     }
 
     private suspend fun existing(fingerprint: String, trade: String?): IngestOutcome.Skipped? = when {
@@ -228,12 +238,16 @@ internal class Ingestion(
         if (restored.originalAmountMinor > 0) sources.forEach { reconcile(restored, it) }
     }
 
+    private suspend fun requestLink(refund: LedgerEntry) {
+        if (deferLinks) deferredRefunds.add(refund.id) else tryLink(refund)
+    }
+
     private suspend fun reconcile(entry: LedgerEntry, d: EntrySource) {
         when (entry.type) {
-            EntryType.REFUND -> if (entry.linkedEntryId == null) tryLink(entry)
+            EntryType.REFUND -> if (entry.linkedEntryId == null) requestLink(entry)
             EntryType.EXPENSE -> if (mayHaveUnlinkedRefunds && (d.externalTradeNo != null || d.merchantOrderNo != null)) {
                 // Exports are often newest first. Reconsider older unmatched refund rows.
-                dao.unresolved(d.externalTradeNo, d.merchantOrderNo).forEach { tryLink(it.entry) }
+                dao.unresolved(d.externalTradeNo, d.merchantOrderNo).forEach { requestLink(it.entry) }
             }
             else -> Unit
         }

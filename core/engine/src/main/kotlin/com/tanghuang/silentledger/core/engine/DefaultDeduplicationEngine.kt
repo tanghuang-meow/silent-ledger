@@ -152,7 +152,9 @@ class DefaultDeduplicationEngine(batch: List<ParsedTransactionDraft> = emptyList
             if (delta > 600_000) return@mapNotNull null
             val high = highMatch(merchantKey(e.merchant), merchant) ||
                 own.any { highMatch(merchantKey(it.rawMerchant), merchant) }
-            val evidence = if (handoff == null) own else sources
+            // The shopping receipt may hold the only bank tail even after a wallet
+            // observation was attached. It remains evidence when the statement arrives.
+            val evidence = if (handoff != null || complementary) sources else own
             val conflict = evidence.any { other ->
                 val left = cardSuffix(other.paymentChannel)
                 val right = cardSuffix(incoming.paymentChannel)

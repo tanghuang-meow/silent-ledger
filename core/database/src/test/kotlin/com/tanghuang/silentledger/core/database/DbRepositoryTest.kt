@@ -445,4 +445,45 @@ class DbRepositoryTest {
         assertTrue(ingestDraft(next) is IngestOutcome.Inserted)
         assertEquals(2, observeActiveEntries().first().size)
     }
+
+    @Test fun newestFirstAmbiguousMerchantOrderCannotTakeTheFirstPurchaseItSees() = exercise {
+        val a = bill.copy(merchantOrderNo = "common")
+        val b = a.copy(fingerprint = "2", externalTradeNo = "other")
+        val credit = refund.copy(merchantOrderNo = "common", relatedExternalTradeNo = null)
+        val empty = exportBackupJson()
+        for (batch in listOf(listOf(credit, a, b), listOf(b, credit, a), listOf(b, a, credit))) {
+            importBackupJson(empty)
+            assertTrue(ingestDrafts(batch).all { it is IngestOutcome.Inserted })
+            val rows = observeActiveEntries().first()
+            assertNull(rows.single { it.type == EntryType.REFUND }.linkedEntryId)
+        }
+    }
+
+    @Test fun explicitReferenceCanDisambiguateSharedMerchantOrderAfterPriorRefundImport() = exercise {
+        val a = bill.copy(merchantOrderNo = "common")
+        val b = a.copy(fingerprint = "2", externalTradeNo = "other")
+        val credit = refund.copy(merchantOrderNo = "common")
+        ingestDraft(credit)
+        val purchases = ingestDrafts(listOf(b, a))
+        val original = (purchases.last() as IngestOutcome.Inserted).entryId
+        assertEquals(original, observeActiveEntries().first().single { it.type == EntryType.REFUND }.linkedEntryId)
+    }
+
+    @Test fun updatingQuickCategoryTwiceKeepsOnlyTheNewChoiceForSubsequentPayments() = exercise {
+        val purchase = (ingestDraft(capture) as IngestOutcome.Inserted).entryId
+        updateEntryCategory(purchase, "daily", capture.merchant)
+        updateEntryCategory(purchase, "home", capture.merchant)
+        assertEquals("home", observeCategoryRules().first().single().targetCategoryId)
+        importBackupJson(exportBackupJson())
+        ingestDraft(capture.copy(fingerprint = "another", occurredAtEpochMs = capture.occurredAtEpochMs + 3_600_000))
+        assertTrue(observeActiveEntries().first().all { it.categoryId == "home" })
+    }
+
+    @Test fun reclassifyingALinkedRefundCannotChangeOnlyItsDisplayCategory() = exercise {
+        val expense = (ingestDraft(bill) as IngestOutcome.Inserted).entryId
+        val credit = (ingestDraft(refund) as IngestOutcome.Inserted).entryId
+        expectAtomicFailure { updateEntryCategory(credit, "travel") }
+        updateEntryCategory(expense, "travel")
+        assertTrue(observeActiveEntries().first().all { it.categoryId == "travel" })
+    }
 }
