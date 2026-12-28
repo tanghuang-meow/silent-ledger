@@ -486,4 +486,40 @@ class DbRepositoryTest {
         updateEntryCategory(expense, "travel")
         assertTrue(observeActiveEntries().first().all { it.categoryId == "travel" })
     }
+
+    @Test fun missingSourceOfDeletedPaymentCannotDropItsTombstoneDuringRestore() = exercise {
+        val id = (ingestDraft(bill) as IngestOutcome.Inserted).entryId
+        softDeleteEntry(id)
+        val original = LedgerBackup.decode(exportBackupJson())
+        expectAtomicFailure { importBackupJson(original.copy(sources = emptyList()).encode()) }
+        assertTrue(ingestDraft(bill) is IngestOutcome.Skipped)
+    }
+
+    @Test fun statusChangeWithoutAMergedSourceCannotErasePendingPayment() = exercise {
+        ingestDraft(capture)
+        ingestDraft(ambiguous)
+        val original = LedgerBackup.decode(exportBackupJson())
+        val damaged = original.copy(reviews = listOf(original.reviews.single().copy(status = ReviewStatus.MERGED)))
+        expectAtomicFailure { importBackupJson(damaged.encode()) }
+        mergeDuplicate(original.reviews.single().id)
+        assertEquals(1, importBackupJson(exportBackupJson()))
+    }
+
+    @Test fun corruptedRowCannotExceedTheSameStoredFieldLimitsAsNewData() = exercise {
+        ingestDraft(bill)
+        val original = LedgerBackup.decode(exportBackupJson())
+        val hugeMerchant = original.entries.single().copy(merchant = "甲".repeat(4097))
+        val hugeSource = original.sources.single().copy(rawSnippet = "甲".repeat(1025))
+        val invalid = listOf(original.copy(entries = listOf(hugeMerchant)), original.copy(sources = listOf(hugeSource)))
+        for (backup in invalid) expectAtomicFailure { importBackupJson(backup.encode()) }
+    }
+
+    @Test fun pendingFingerprintMustActuallyBelongToTheReviewedPair() = exercise {
+        ingestDraft(capture)
+        ingestDraft(ambiguous)
+        val original = LedgerBackup.decode(exportBackupJson())
+        val rekeyed = original.reviews.single().copy(pairFingerprint = "0".repeat(64))
+        expectAtomicFailure { importBackupJson(original.copy(reviews = listOf(rekeyed)).encode()) }
+        assertEquals(1, observePendingDuplicates().first().size)
+    }
 }

@@ -501,4 +501,22 @@ class OfficialBillCsvParserTest {
         assertEquals(EntryType.REFUND, parse("$alipay\n$r").drafts.single().type)
         assertEquals(EntryType.EXPENSE, parse("$alipay\n" + aliPurchase.replace("交易成功", "已扣款")).drafts.single().type)
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["+999999999-12-31 23:59:59", "+999999999-12-31T23:59:59Z", "2026-02-30T12:00:00Z"])
+    fun dateOutsideEpochDoesNotAbortOtherRecords(stamp: String) {
+        val broken = purchase.replace(time, stamp)
+        val parsed = parse("$wechat\n$broken\n$purchase")
+        assertEquals(1, parsed.skippedRows)
+        assertEquals(epoch, parsed.drafts.single().occurredAtEpochMs)
+        assertTrue(parsed.warnings.single().contains("第 2 行"))
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["支付成功后扣款已撤销", "未付款成功", "未扣款成功", "交易成功后已冲正",
+        "交易成功后已作废", "交易成功后已冲销", "支付成功（已取消）"])
+    fun reversedDebitsDoNotClaimTheTradeId(status: String) {
+        val parsed = parse("$alipay\n" + aliPurchase.replace("交易成功", status))
+        assertTrue(parsed.drafts.isEmpty())
+    }
 }

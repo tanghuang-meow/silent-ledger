@@ -1,6 +1,7 @@
 package com.tanghuang.silentledger.core.database
 
 import com.tanghuang.silentledger.core.engine.DefaultCategoryRuleEngine
+import com.tanghuang.silentledger.core.engine.DefaultDeduplicationEngine
 import com.tanghuang.silentledger.core.engine.IgnoreRuleEngine
 import com.tanghuang.silentledger.core.model.*
 import kotlinx.serialization.Serializable
@@ -83,18 +84,26 @@ internal data class LedgerBackup(
 
         val byId = entries.associateBy { it.id }
         val seenSources = mutableSetOf<String>()
-        val keys = mutableSetOf<String>()
+        val reviewed = reviews.mapTo(HashSet()) { it.existingEntryId }
+        val reviewedSources = mutableMapOf<String, MutableList<String>>()
+        val ownerByFingerprint = HashMap<String, String>()
         val trades = mutableSetOf<String>()
         for (s in sources) {
             val owner = requireNotNull(byId[s.entryId]) { "来源缺少所属账单" }
-            require(s.fingerprint.isNotBlank() && keys.add(s.fingerprint) && s.confidence in 0f..1f)
+            require(s.fingerprint.isNotBlank() && s.fingerprint.length <= 512 && s.confidence in 0f..1f)
+            require(ownerByFingerprint.put(s.fingerprint, s.entryId) == null) { "来源指纹重复" }
+            if (s.entryId in reviewed) reviewedSources.getOrPut(s.entryId) { ArrayList() }.add(s.fingerprint)
+            require(s.rawMerchant.isNotBlank() && s.rawMerchant.length <= 4096 && s.rawSnippet.length <= 1024)
+            require(listOf(s.externalTradeNo, s.relatedExternalTradeNo, s.merchantOrderNo, s.paymentChannel)
+                .all { it == null || it.length <= 1024 })
             require(s.rawTimestampEpochMs in 0..253402300799999L)
             SourceRow.forEntry(s, owner.originalType ?: owner.type).tradeKey?.let { require(trades.add(it)) }
             if (s.deletedAtEpochMs == null) seenSources.add(s.entryId)
         }
         val remaining = mutableMapOf<String, Long>()
         for (e in entries) {
-            require(e.merchant.isNotBlank() && e.categoryId.isNotBlank() && e.occurredAtEpochMs in 0..253402300799999L)
+            require(e.merchant.isNotBlank() && e.merchant.length <= 4096 && e.categoryId.isNotBlank())
+            require(e.occurredAtEpochMs in 0..253402300799999L && e.accountName.length <= 1024)
             require(e.originalAmountMinor >= 0 && e.amountCnyFen >= 0 && e.fxRateToCnyMicros > 0)
             if (e.originalAmountMinor == 0L) require(version >= 2 && e.amountCnyFen == 0L)
             require(e.originalType != EntryType.IGNORED)
@@ -104,7 +113,8 @@ internal data class LedgerBackup(
             require(e.fxRateSource.isNotBlank() && e.reimbursableCnyFen >= 0)
             verifyQuote(e.originalAmountMinor, e.currency,
                 FxConversionResult(e.amountCnyFen, e.fxRateToCnyMicros, e.fxRateSource))
-            require(e.deletedAtEpochMs != null || e.id in seenSources) { "账单没有有效来源" }
+            // A deliberate deletion still relies on its source for reimport suppression.
+            require(e.id in seenSources) { "账单或删除记录没有有效来源" }
             if (e.linkedEntryId != null) {
                 val purchase = requireNotNull(byId[e.linkedEntryId])
                 require(e.type == EntryType.REFUND && purchase.type == EntryType.EXPENSE && e.currency == purchase.currency)
@@ -118,15 +128,26 @@ internal data class LedgerBackup(
             }
         }
         val kept = keptBoth.mapTo(mutableSetOf()) { it.pairFingerprint }
+        val waiting = mutableSetOf<String>()
         for (review in reviews) {
             val e = requireNotNull(byId[review.existingEntryId])
             val d = review.incomingDraft.checked()
             require(e.currency == d.currency && e.originalAmountMinor == d.originalAmountMinor && e.type == d.type)
             require(d.type != EntryType.IGNORED && d.originalAmountMinor > 0L)
             require(review.score in 0..100 && review.reasons.isNotEmpty())
-            if (review.status == ReviewStatus.KEPT_BOTH) require(review.pairFingerprint in kept)
+            require(reviewedSources[e.id].orEmpty().any { prior ->
+                prior != d.fingerprint &&
+                    DefaultDeduplicationEngine.pairFingerprint(prior, d.fingerprint) == review.pairFingerprint
+            }) { "复核记录与来源指纹不一致" }
+            val owner = ownerByFingerprint[d.fingerprint]
+            if (review.status == ReviewStatus.KEPT_BOTH) {
+                require(review.pairFingerprint in kept && owner != null && owner != e.id) { "缺少保留的另一笔账单" }
+            } else if (review.status == ReviewStatus.MERGED) {
+                require(owner == e.id) { "缺少已合并的来源" }
+            }
             if (review.status == ReviewStatus.PENDING && review.deletedAtEpochMs == null) {
-                require(review.pairFingerprint !in kept && e.deletedAtEpochMs == null && keys.add(d.fingerprint))
+                require(review.pairFingerprint !in kept && e.deletedAtEpochMs == null)
+                require(owner == null && waiting.add(d.fingerprint))
                 ReviewRow(review).tradeKey?.let { require(trades.add(it)) }
                 val quote = requireNotNull(review.pendingFx)
                 verifyQuote(d.originalAmountMinor, d.currency, quote)

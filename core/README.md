@@ -13,7 +13,7 @@ val alerts = DefaultOverseasSmsParser()
 val statements = CompositeBillStatementParser()
 ```
 
-- 仅在用户开启服务后传入下表支持的 `ScreenSnapshot`。按采集顺序调用 `payments.offer(snapshot)`。两次有效采样一致可以出单，使用平台默认名时先留出时间等商户信息出现。若只有一帧，延迟 `payments.settleMs`（默认 500 ms）后调用 `payments.flush(System.currentTimeMillis())`，最长缓冲 2 秒。新支付帧到达时更新定时任务，避免系统窗口事件打断付款结果。勿逐帧 reset，否则会清除 45 秒冷却记录。
+- 仅在用户开启服务后传入下表支持的 `ScreenSnapshot`。按采集顺序调用 `payments.offer(snapshot)`。两次有效采样一致可以出单，使用平台默认名时先留出时间等商户信息出现。只出现一帧的回执默认等待 500 ms，最长缓冲 2 秒。各包独立计时，同包历史或失败帧仍会撤销候选。勿逐帧 reset，否则会清除 45 秒冷却记录。
 - 已获用户授权的短信，先按消息拼接分段，用 `alerts.parse(sender, body, timestampMillis)`。同一条短信重试沿用原始时间戳。解析返回 null 即忽略，勿持久化或记录原短信、屏幕树、验证码。银行名称与服务号只作为格式线索。
 - 用 `statements.parse(bytes, fileName)` 识别微信、支付宝 CSV 和 XLSX。选择器同时接受 `text/csv` 和 `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`。应用层读取数据时限制为 8 MiB，解析器按文件头分流，旧的 `CompositeBillCsvParser` 仍可单独使用。两种格式共用交易指纹、退款关联和单号清洗逻辑。向用户显示 `warnings` 和 `skippedRows`。只有退款状态、没有独立退款明细时保留原支出并提示核对。
 - CSV 支持 UTF-8、UTF-8 BOM、GBK 和 GB18030。日期与时间可用制表符或连续空白分隔。引号内可换行，末尾未闭合时保留之前的完整记录并提示跳过残段。列数不符的行单独跳过，其他引号结构错误拒收整份文件。
@@ -32,7 +32,7 @@ val statements = CompositeBillStatementParser()
 | 美团、美团外卖 | `com.sankuai.meituan`、`com.sankuai.meituan.takeoutnew` | `MEITUAN_ACCESSIBILITY` |
 | 抖音 | `com.ss.android.ugc.aweme` | `DOUYIN_ACCESSIBILITY` |
 
-`CompositeAccessibilityParser` 统一路由。商户页明确标注微信或支付宝付款时跳过。否则，一条钱包采集和一条商户采集的人民币支出金额完全一致且时间差不超过 90 秒时，自动配对一次。多个候选优先选择时间最近的未配对记录。保留商户名、商品备注和钱包付款方式，官方账单可根据钱包原始商户继续补单号。不同消费在窗口内恰好同额仍有误合并风险。两个钱包之间、两个商户应用之间以及账单文件均不使用这条 90 秒规则。
+`CompositeAccessibilityParser` 统一路由。商户页明确标注微信或支付宝付款时跳过。否则，一条钱包采集和一条商户采集的人民币支出金额完全一致且时间差不超过 90 秒时，自动配对一次。多个候选优先选择时间最近的未配对记录。明确的卡尾号冲突，或最近的候选在时间和商户证据上仍然并列时，进入复核。保留商户名、商品备注和钱包付款方式，官方账单可根据钱包原始商户继续补单号。不同消费在窗口内恰好同额仍有误合并风险。两个钱包之间、两个商户应用之间以及账单文件均不使用这条 90 秒规则。
 
 ### 快捷收银台与商户补全
 
@@ -42,7 +42,23 @@ val statements = CompositeBillStatementParser()
 
 钱包默认名与同平台官方账单的人民币支出金额相同、原始时间相差不超过 120 秒、卡尾号无冲突且候选唯一时，可合并来源并补全商户。已有真实商户名或手动分类会保留。整份文件请一次传给 `ingestDrafts`，以便在关联前检查同批多笔同额候选，存在歧义时交给用户复核。
 
-### 可选单帧诊断
+### 服务调度与可选诊断
+
+多应用回跳时，让单消费者按采集顺序处理快照和定时事件。在同一帧上，`offer` 和 `offerDiagnosed` 只调用一个。启用诊断时推荐下面的入口。
+
+```kotlin
+val result = payments.offerDiagnosed(snapshot)
+val frame = result.diagnostic
+val stage = result.stage
+val emitted = result.emitted
+val deadline = payments.nextFlushAtEpochMs
+```
+
+- `CaptureStage` 有 `REJECTED`、`WAITING`、`COOLDOWN`、`EMITTED` 四种状态。`emitted` 表示去抖后应写入的草稿。收到仓储的成功结果后，才能显示入账状态。
+- 每次消费事件后，按 `nextFlushAtEpochMs` 安排最早一次唤醒，值为 null 时不安排。定时器只投递事件。到期用 `payments.flushReady(System.currentTimeMillis())` 取出所有已到期的草稿，再安排下一次唤醒。`flush(now)` 兼容原调用，每次最多返回一条。不应让其他包的新帧反复推迟钱包的截止时间。
+- 单独提交写库任务。取消或刷新定时器时保留已产出的写库任务。写入失败时用原草稿及指纹重试，勿靠重放屏幕树恢复。
+
+### 单帧诊断
 
 `com.tanghuang.silentledger.core.engine.AccessibilityParseDiagnostics` 是无状态 Kotlin 对象，使用与正式解析相同的判断。输入最多 2048 个节点、单段文本最多 4096 个字符、总文本最多 256 Ki 个字符，超限会返回诊断原因。
 
@@ -51,7 +67,7 @@ val result: ParseDiagnostic = AccessibilityParseDiagnostics.diagnose(snapshot)
 val safeSummary = result.toString()
 ```
 
-`draft` 是当前帧的可空草稿。请保持 `offer` 和 `flush` 为实际入账入口，避免诊断重复写入。单帧命中不代表去抖或落库成功。只在用户开启诊断后临时使用，关闭后清空。可复制的摘要仅含固定中文 `reason`、白名单标题 `extractedHeading` 和 `nodeCount`。草稿、`extractedAmountFen` 和 `extractedMerchant` 含个人数据，勿放入复制文本、日志或文件。无障碍快照不应持久化。
+`draft` 是当前帧的可空草稿。独立诊断不会推进去抖状态，请勿把 `diagnostic.draft` 直接入库。默认 `toString()` 只含是否命中和节点数。单帧命中不代表去抖或落库成功。只在用户开启诊断后临时使用，关闭后清空。可复制的摘要仅含固定中文 `reason`、白名单标题 `extractedHeading` 和 `nodeCount`。草稿、`extractedAmountFen` 和 `extractedMerchant` 含个人数据，勿放入复制文本、日志或文件。无障碍快照不应持久化。
 
 ## 隔离与恢复
 
@@ -62,18 +78,18 @@ val safeSummary = result.toString()
 
 ## 核对、规则、预算
 
-- `observeActiveEntries()` 返回有效账单，`observeSourcesForEntry(id)` 返回原始来源、平台交易号和支付方式。订阅 `observePendingDuplicates()`，按 existingEntryId 从有效账单取出原单，与 incomingDraft 并排展示，reasons 为中文命中理由。只在明确选择后调用 `mergeDuplicate(id)` 或 `keepBothDuplicate(id)`。`deferDuplicate(id)` 保持待核对。未决草稿不进入统计。软删前需处理该笔待核对记录。
-- 交易号按支付平台区分。退款与消费可复用原单号。优先按原交易号关联退款，其次用唯一且同商户、同平台的商户单号。多笔退款合计不能超过原币实付。缺少可靠关联的退款仍按到账日显示，允许手动 `linkRefundToExpense(refundId, purchaseId)`。
-- `DefaultCategories.all` 提供默认分类、图标和颜色。只改分类调用 `updateEntryCategory(id, categoryId)`。若要预览“以后也这样记”，用 `DefaultCategoryRuleEngine().fromEntry(entry.copy(categoryId = categoryId))` 构造草案，`previewRule(rule)` 按账单计数。确认后使用 `saveCategoryRule(rule)`。也可直接传 `updateEntryCategory` 的第三个参数一次完成改分类和生成规则，两个入口择一使用。
+- `observeActiveEntries()` 返回有效账单，`observeSourcesForEntry(id)` 返回原始来源、平台交易号和支付方式。订阅 `observePendingDuplicates()`，按 existingEntryId 从有效账单取出原单，与 incomingDraft 并排展示，reasons 为中文命中理由。只在明确选择后调用 `mergeDuplicate(id)` 或 `keepBothDuplicate(id)`。`deferDuplicate(id)` 保持待核对。未决草稿不进入统计。软删前需处理该笔待核对记录。多个待核对项指向同一原单时，仓储会复查同平台交易号。遇到不同单号会拒绝合并并保留待核对项，可选择两笔都保留。
+- 交易号按支付平台区分。退款与消费可复用原单号。优先按原交易号关联退款，其次用唯一且同商户、同平台的商户单号。多笔退款合计不能超过原币实付。缺少可靠关联的退款仍按到账日显示，允许手动 `linkRefundToExpense(refundId, purchaseId)`。已关联的退款跟随原消费分类，需编辑原消费。批量导入会等全部来源写入后判断商户单号是否唯一。
+- `DefaultCategories.all` 提供默认分类、图标和颜色。只改分类调用 `updateEntryCategory(id, categoryId)`。若要预览“以后也这样记”，用 `DefaultCategoryRuleEngine().fromEntry(entry.copy(categoryId = categoryId))` 构造草案，`previewRule(rule)` 按账单计数。确认后使用 `saveCategoryRule(rule)`。也可直接传 `updateEntryCategory` 的第三个参数一次完成改分类和生成规则，两个入口择一使用。同一匹配方式及商户的快捷规则再次生成时使用同一 ID，旧版 UUID 规则仍保留。缺少商户的“支付宝消费”等平台名不允许一键生成规则，此时请只改当前分类。
 - `observeCategoryRules()`、`deleteCategoryRule(id)`、`applyRuleToHistory(rule)` 供管理页使用。优先级数字越大越优先，同级按 id 排序。时段端点与金额上下限都包含在内，支持跨午夜。时间默认 UTC+8。正则采用 RE2/J，保存时捕获 IllegalArgumentException 提示用户，不支持反向引用、环视。保存不自动修改历史。
-- 月预算用 `setMonthlyBudget(year, month, amountCnyFen)`，传 null 清除。`observeMonthlyBudget(year, month)` 返回可空金额。固定项使用 `saveFixedExpense(item)`、`deleteFixedExpense(id)` 和 `observeFixedExpenses()`。每笔实付最多解除一项预留，金额需完全相同。有商户关键词时优先按关键词匹配，否则要求分类一致。完全退款后恢复预留。
-- 用 `LedgerAnalyticsEngine().monthly(entries, year, month, budget, fixed, pendingDuplicateCount = pending.size)` 计算看板。传全量有效账单，包含其他月份的退款。netExpenseCnyFen、dailyPoints 和 categoryBreakdowns 按购买日扣除已关联退款，appliedRefundCnyFen 为本月消费被抵扣的金额。refundedCnyFen 按实际回款月计算。cashInflowCnyFen 含收入与退款，cashOutflowCnyFen 为原始支出，均不计内部转账。未关联退款只影响现金流。safeBudget 为 null 表示没有设置预算。剩余天数含今日，超支日均向下取整至分，过去月份日均可用显示 0。
+- 月预算用 `setMonthlyBudget(year, month, amountCnyFen)`，传 null 清除。`observeMonthlyBudget(year, month)` 返回可空金额。固定项使用 `saveFixedExpense(item)`、`deleteFixedExpense(id)` 和 `observeFixedExpenses()`。每笔实付最多解除一项预留，金额需完全相同。有商户关键词时优先按关键词匹配，否则要求分类一致。完全退款后恢复预留。月度收付和全部启用固定项会在写入事务内检查整数范围，无法安全汇总时回滚整次写入。
+- 用 `LedgerAnalyticsEngine().monthly(entries, year, month, budget, fixed, pendingDuplicateCount = pending.size)` 计算看板。传全量有效账单，包含其他月份的退款。netExpenseCnyFen、dailyPoints 和 categoryBreakdowns 按购买日扣除已关联退款，appliedRefundCnyFen 为本月消费被抵扣的金额。外币退款按累计原币退款占原币实付的比例冲回原单人民币成本，一次四舍五入至分。refundedCnyFen 按实际回款月和实结人民币金额计算，因此汇率变化时两者可能不同。cashInflowCnyFen 含收入与退款，cashOutflowCnyFen 为原始支出，均不计内部转账。未关联退款只影响现金流。safeBudget 为 null 表示没有设置预算。剩余天数含今日，超支日均向下取整至分，过去月份日均可用显示 0。
 
 ## 备份与验证
 
 `RoomLedgerRepository.create(context)` 自动注册 `SilentLedgerDatabase.MIGRATION_1_2`，自建 Room 实例时需显式注册。v1 升级保留原表和记录，新增两个可空字段及隔离规则表。
 
-`exportBackupJson()` 返回 v2 本地明文 JSON，包含来源、软删记录、隔离记录和规则、预算、全部复核状态与保留指纹。只写入用户选择的文件，勿写日志或上传。用户明确确认替换后再调用 `importBackupJson(json)`。它校验版本、来源、金额和关联关系，再在同一事务内替换数据，返回恢复的有效账单数（不含隔离和软删）。v1 备份仍能恢复，隔离规则回到默认配置。不要在主线程读取大文件。
+`exportBackupJson()` 返回 v2 本地明文 JSON，包含来源、软删记录、隔离记录和规则、预算、全部复核状态与保留指纹。只写入用户选择的文件，勿写日志或上传。用户明确确认替换后再调用 `importBackupJson(json)`。它校验版本、来源、金额和关联关系，再在同一事务内替换数据，返回恢复的有效账单数（不含隔离和软删）。v1 备份仍能恢复，隔离规则回到默认配置。请使用原始导出的 JSON，缺失删除标记、复核关联不完整或金额与冻结汇率矛盾的备份会被拒绝。格式校验无法证明文件来源或防止人为篡改。不要在主线程读取大文件。
 
 ```powershell
 .\gradlew.bat :core:model:test :core:engine:test :core:database:testDebugUnitTest :app:assembleDebug

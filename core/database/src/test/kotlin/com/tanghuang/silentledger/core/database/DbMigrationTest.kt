@@ -3,6 +3,7 @@ package com.tanghuang.silentledger.core.database
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import androidx.room.Room
+import com.tanghuang.silentledger.core.engine.DefaultDeduplicationEngine
 import com.tanghuang.silentledger.core.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -61,6 +62,10 @@ class DbMigrationTest {
                 assertTrue(isolated.ignoreReason.orEmpty().contains("示例供水"))
                 assertEquals(300L, isolated.amountCnyFen)
                 assertEquals("A2", repository.observeSourcesForEntry(isolated.id).first().single().externalTradeNo)
+                val backup = repository.exportBackupJson()
+                assertEquals(1, repository.importBackupJson(backup))
+                assertEquals(backup, repository.exportBackupJson())
+                verifyV1Data(db, repository)
             }
         } finally {
             context.deleteDatabase(name)
@@ -130,11 +135,14 @@ class DbMigrationTest {
             """INSERT INTO sources VALUES ('wechat:WX1','s1','p1','WECHAT_BILL_IMPORT','WX1','零钱',
                '示例面馆',1000,'old-fp','',1.0,NULL,NULL,1000,1000,NULL)""",
         )
+        // v1 used the same pair-v1 algorithm. Use an actual key so the fixture
+        // also exercises backup validation after a migration and reopen.
+        val pair = DefaultDeduplicationEngine.pairFingerprint("old-fp", "d1")
         db.execSQL(
             """INSERT INTO reviews VALUES ('d1',NULL,'rev1','p1',
                '{"type":"EXPENSE","originalAmountMinor":2450,"currency":"CNY","merchant":"待核对",
                  "occurredAtEpochMs":1100,"sourceType":"ALIPAY_BILL_IMPORT","fingerprint":"d1"}',
-               50,'["金额相同"]','old-pair','PENDING',1100,1100,NULL,
+               50,'["金额相同"]','$pair','PENDING',1100,1100,NULL,
                '{"amountCnyFen":2450,"rateToCnyMicros":1000000,"rateSource":"native-cny"}')""",
         )
         db.execSQL(

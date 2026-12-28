@@ -227,9 +227,10 @@ private fun parseTime(raw: String): Long = try {
         if (parsed.isSupported(java.time.temporal.ChronoField.OFFSET_SECONDS)) OffsetDateTime.from(parsed).toInstant()
         else LocalDateTime.from(parsed).toInstant(chinaOffset)
     } else LocalDateTime.parse(normalized, billTime).toInstant(chinaOffset)
-    val millis = instant.toEpochMilli()
-    if (millis !in 0..253402300799999L) throw InvalidRow("时间无效")
-    millis
+    // LocalDateTime allows signed nine-digit years. Bound seconds before
+    // converting to Long milliseconds so an invalid row cannot abort a whole CSV.
+    if (instant.epochSecond !in 0..253402300799L) throw InvalidRow("时间无效")
+    instant.toEpochMilli()
 } catch (_: DateTimeParseException) {
     throw InvalidRow("时间无效")
 }
@@ -248,7 +249,7 @@ private fun parseCny(raw: String): Long {
 private val unpaid = Regex(
     "关闭|等待[^已]{0,32}付款|待(?:买家|用户|对方)?(?:支付|付款)|未(?:付款|支付|扣款|成功|完成)|货到付款|" +
         "不成功|未(?:交易|支付|付款|扣款)(?:成功|完成)|预授权|冻结|拒付|" +
-        "失败|拒绝|取消|已撤销|处理中|支付中|付款中|退款中|进行中|待收款|待入账",
+        "失败|拒绝|取消|已撤销|已冲正|已作废|已冲销|处理中|支付中|付款中|退款中|进行中|待收款|待入账",
 )
 private val settled = Regex(
     "^(?:成功|完成)$|(?:交易|支付|付款|消费|扣款|收钱|收款|入账|转账|转入|转出|充值|存入|提现|还款|到账|发放|领取|退还|退款|汇款)(?:成功|完成)|" +
