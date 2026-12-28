@@ -13,28 +13,61 @@ import kotlinx.coroutines.launch
 
 /**
  * Silent SMS receiver exclusively for overseas bank transaction SMS parsing.
- * Reassembles multipart SMS preserving the original message timestamp, parses via
- * DefaultOverseasSmsParser, and never logs or persists raw SMS bodies.
+ *
+ * V0.3.1 audit hardening (A08):
+ * - Calls goAsync() immediately after action check before reading PDUs.
+ * - Moves PDU extraction, sender-grouped reassembly, and parsing onto Dispatchers.IO.
+ * - Isolates parser throwables and enqueues minimal parsed drafts into durable DraftIngestionQueue
+ *   (fast spool return ensures finish() completes well inside broadcast timeout even during imports).
+ * - Never persists or logs raw SMS bodies.
  */
 class OverseasSmsReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context?, intent: Intent?) {
         val appContext = context?.applicationContext as? SilentLedgerApplication ?: return
         if (intent?.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
-        val parts = Telephony.Sms.Intents.getMessagesFromIntent(intent)
-        if (parts.isEmpty()) return
-
-        val sender = parts.firstOrNull()?.displayOriginatingAddress.orEmpty()
-        val body = parts.joinToString(separator = "") { it.displayMessageBody.orEmpty() }
-        val originalTimestampMs = parts.firstOrNull()?.timestampMillis ?: return
-        if (sender.isBlank() || body.isBlank()) return
-
-        val draft = parser.parse(sender = sender, body = body, receivedAtEpochMs = originalTimestampMs) ?: return
 
         val pendingResult = goAsync()
         receiverScope.launch {
             try {
-                runCatching { appContext.repository.ingestDraft(draft) }
+                val parts = runCatching { Telephony.Sms.Intents.getMessagesFromIntent(intent) }.getOrNull()
+                if (parts.isNullOrEmpty()) return@launch
+
+                // Group non-empty segments by sender preserving system order and earliest part timestamp
+                data class SegmentGroup(var timestampMs: Long, val body: StringBuilder)
+                val grouped = LinkedHashMap<String, SegmentGroup>()
+                for (part in parts) {
+                    val sender = runCatching { part?.displayOriginatingAddress?.trim() }.getOrNull()
+                    val text = runCatching { part?.displayMessageBody }.getOrNull()
+                    val ts = runCatching { part?.timestampMillis }.getOrNull() ?: 0L
+                    if (sender.isNullOrEmpty() || text.isNullOrEmpty()) continue
+
+                    val group = grouped[sender]
+                    if (group == null) {
+                        grouped[sender] = SegmentGroup(timestampMs = ts, body = StringBuilder(text))
+                    } else {
+                        if (ts in 1 until group.timestampMs || group.timestampMs <= 0L) {
+                            group.timestampMs = ts
+                        }
+                        group.body.append(text)
+                    }
+                }
+
+                for ((sender, group) in grouped) {
+                    val fullBody = group.body.toString()
+                    if (fullBody.isBlank() || group.timestampMs <= 0L) continue
+                    val draft = try {
+                        parser.parse(
+                            sender = sender,
+                            body = fullBody,
+                            receivedAtEpochMs = group.timestampMs,
+                        )
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+
+                    appContext.draftQueue.enqueue(draft)
+                }
             } finally {
                 pendingResult.finish()
             }

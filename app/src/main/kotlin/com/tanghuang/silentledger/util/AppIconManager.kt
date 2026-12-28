@@ -10,7 +10,7 @@ enum class AppIconOption(
     val labelZh: String,
     val subtitleZh: String,
     val aliasClassName: String,
-    @DrawableRes val previewRes: Int,
+    @param:DrawableRes val previewRes: Int,
 ) {
     HAPPY(
         labelZh = "歪头元气",

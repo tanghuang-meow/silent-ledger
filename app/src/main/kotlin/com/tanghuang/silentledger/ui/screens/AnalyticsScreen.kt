@@ -22,6 +22,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +42,7 @@ import com.tanghuang.silentledger.ui.components.CategoryDot
 import com.tanghuang.silentledger.ui.components.MonthlyHeatmapGrid
 import com.tanghuang.silentledger.ui.components.UiCategories
 import com.tanghuang.silentledger.ui.components.formatCnyFen
+import com.tanghuang.silentledger.ui.components.safePercentage
 import com.tanghuang.silentledger.ui.theme.AdaptiveSurfaceCard
 import com.tanghuang.silentledger.ui.theme.LocalSilentPalette
 
@@ -59,12 +61,14 @@ fun AnalyticsScreen(
     var selectedHeatmapDay by remember(state.selectedYear, state.selectedMonth) {
         mutableStateOf<Int?>(null)
     }
+    var expandAllCategories by remember { mutableStateOf(false) }
 
     val dailyMap = remember(m.dailyPoints) {
         m.dailyPoints.associate { it.dayOfMonth to it.netExpenseCnyFen }
     }
-    val totalNet = breakdowns.sumOf { it.netExpenseCnyFen }.coerceAtLeast(1L)
+    val totalNet = breakdowns.sumOf { it.netExpenseCnyFen.coerceAtLeast(0L) }.coerceAtLeast(1L)
     val selectedBreakdown = breakdowns.firstOrNull { it.categoryId == selectedCategoryId }
+    val legendItems = if (expandAllCategories) breakdowns else breakdowns.take(6)
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -76,8 +80,7 @@ fun AnalyticsScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Month Switcher
-        item {
+        item(key = "analytics_header") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -112,13 +115,9 @@ fun AnalyticsScreen(
             }
         }
 
-        // Net Summary 3-up strip + cashflow clarity
-        item {
+        item(key = "analytics_summary") {
             AdaptiveSurfaceCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     MetricColumn(label = "月净支出", value = formatCnyFen(m.netExpenseCnyFen), highlight = palette.textPrimary)
                     MetricColumn(label = "已冲减退款", value = formatCnyFen(m.appliedRefundCnyFen), highlight = palette.positive)
                     MetricColumn(label = "日均花销", value = formatCnyFen(m.dailyAverageExpenseCnyFen), highlight = palette.accent)
@@ -137,11 +136,10 @@ fun AnalyticsScreen(
             }
         }
 
-        // Donut Chart + Interactive Category Selector
-        item {
+        item(key = "analytics_donut") {
             AdaptiveSurfaceCard {
                 Text(
-                    text = "分类占比（点击下方分类查看商户排行）",
+                    text = "分类占比（点击分类查看商户排行）",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
                     color = palette.textPrimary,
@@ -163,12 +161,12 @@ fun AnalyticsScreen(
                         )
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            breakdowns.take(6).forEach { item ->
+                            legendItems.forEach { item ->
                                 val cat = UiCategories.byId(item.categoryId)
                                 val isSel = selectedCategoryId == item.categoryId
-                                val pct = ((item.netExpenseCnyFen * 100) / totalNet).toInt()
+                                val pct = safePercentage(item.netExpenseCnyFen, totalNet)
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -199,15 +197,25 @@ fun AnalyticsScreen(
                                     )
                                 }
                             }
+                            if (breakdowns.size > 6) {
+                                TextButton(
+                                    onClick = { expandAllCategories = !expandAllCategories },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) {
+                                    Text(
+                                        text = if (expandAllCategories) "收起部分分类" else "展开全部 ${breakdowns.size} 个分类",
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Merchant Leaderboard Drill-Down
         if (selectedBreakdown != null) {
-            item {
+            item(key = "analytics_merchants") {
                 val cat = UiCategories.byId(selectedBreakdown.categoryId)
                 val maxMerchant = (selectedBreakdown.topMerchants.maxOfOrNull { it.netExpenseCnyFen } ?: 1L).coerceAtLeast(1L)
 
@@ -223,21 +231,14 @@ fun AnalyticsScreen(
                             fontWeight = FontWeight.SemiBold,
                             color = palette.textPrimary,
                         )
-                        Text(
-                            text = "${selectedBreakdown.transactionCount} 笔",
-                            fontSize = 12.sp,
-                            color = palette.textMuted,
-                        )
+                        Text(text = "${selectedBreakdown.transactionCount} 笔", fontSize = 12.sp, color = palette.textMuted)
                     }
                     Spacer(modifier = Modifier.height(12.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         selectedBreakdown.topMerchants.take(6).forEach { merchant ->
-                            val frac = (merchant.netExpenseCnyFen.toFloat() / maxMerchant.toFloat()).coerceIn(0.08f, 1f)
+                            val frac = (merchant.netExpenseCnyFen.toDouble() / maxMerchant.toDouble()).toFloat().coerceIn(0.08f, 1f)
                             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text(
                                         text = "${merchant.merchant} (${merchant.transactionCount}笔)",
                                         fontSize = 13.sp,
@@ -275,8 +276,7 @@ fun AnalyticsScreen(
             }
         }
 
-        // Monthly Spend Heatmap
-        item {
+        item(key = "analytics_heatmap") {
             val pickedSpend = selectedHeatmapDay?.let { dailyMap[it] ?: 0L }
             AdaptiveSurfaceCard {
                 Row(
@@ -316,11 +316,7 @@ fun AnalyticsScreen(
 }
 
 @Composable
-private fun MetricColumn(
-    label: String,
-    value: String,
-    highlight: Color,
-) {
+private fun MetricColumn(label: String, value: String, highlight: Color) {
     val palette = LocalSilentPalette.current
     Column {
         Text(text = label, fontSize = 12.sp, color = palette.textMuted)

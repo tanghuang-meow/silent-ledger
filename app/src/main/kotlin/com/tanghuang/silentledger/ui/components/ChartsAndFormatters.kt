@@ -36,13 +36,13 @@ import com.tanghuang.silentledger.core.model.CategoryDefinition
 import com.tanghuang.silentledger.core.model.CurrencyCode
 import com.tanghuang.silentledger.core.model.Money
 import com.tanghuang.silentledger.core.model.SourceType
+import com.tanghuang.silentledger.data.LedgerViewModel
 import com.tanghuang.silentledger.ui.theme.LocalSilentPalette
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.text.DecimalFormat
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.time.Instant
+import java.time.format.DateTimeFormatter
 
 object UiCategories {
     val all: List<CategoryDefinition> = CoreCategories.all
@@ -64,8 +64,9 @@ object UiCategories {
     }
 }
 
-private val MONEY_FORMAT = DecimalFormat("#,##0.00")
-private val SHORT_TIME_FORMAT = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA)
+private val MONEY_FORMAT_TL = ThreadLocal.withInitial { DecimalFormat("#,##0.00") }
+private val SHORT_TIME_FMT: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(LedgerViewModel.LEDGER_ZONE)
 
 fun formatCnyFen(fen: Long, showPlus: Boolean = false): String {
     val sign = when {
@@ -73,14 +74,23 @@ fun formatCnyFen(fen: Long, showPlus: Boolean = false): String {
         showPlus && fen > 0 -> "+"
         else -> ""
     }
-    val absVal = BigDecimal(kotlin.math.abs(fen)).divide(BigDecimal(100), 2, RoundingMode.HALF_UP)
-    return "${sign}¥${MONEY_FORMAT.format(absVal)}"
+    val absBig = BigDecimal.valueOf(fen).abs().divide(BigDecimal.valueOf(100L), 2, RoundingMode.HALF_UP)
+    val formatted = MONEY_FORMAT_TL.get()?.format(absBig) ?: absBig.toPlainString()
+    return "${sign}¥$formatted"
 }
 
-fun formatOriginalMoney(amountMinor: Long, currency: CurrencyCode): String =
-    Money(amountMinor = kotlin.math.abs(amountMinor), currency = currency).toDisplayString()
+fun formatOriginalMoney(amountMinor: Long, currency: CurrencyCode): String {
+    val safeMinor = if (amountMinor == Long.MIN_VALUE) Long.MAX_VALUE else kotlin.math.abs(amountMinor)
+    return Money(amountMinor = safeMinor, currency = currency).toDisplayString()
+}
 
-fun formatEntryTime(epochMs: Long): String = SHORT_TIME_FORMAT.format(Date(epochMs))
+fun formatEntryTime(epochMs: Long): String = SHORT_TIME_FMT.format(Instant.ofEpochMilli(epochMs))
+
+/** Overflow-safe percentage in 0..100 without Long*100 overflow (A20). */
+fun safePercentage(part: Long, total: Long): Int {
+    if (part <= 0L || total <= 0L) return 0
+    return ((part.toDouble() / total.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+}
 
 fun sourceBadgeLabel(type: SourceType): String = when (type.name) {
     "WECHAT_ACCESSIBILITY" -> "微信无障碍"
@@ -114,11 +124,18 @@ fun WeeklySpendBarChart(
         verticalAlignment = Alignment.Bottom,
     ) {
         points.forEach { pt ->
-            val ratio = (pt.netExpenseCnyFen.toFloat() / maxExpense.toFloat()).coerceIn(0.08f, 1f)
+            val isZero = pt.netExpenseCnyFen <= 0L
+            val heightDp = if (isZero) {
+                2.dp
+            } else {
+                val ratio = (pt.netExpenseCnyFen.toDouble() / maxExpense.toDouble()).toFloat().coerceIn(0.08f, 1f)
+                (60f * ratio).dp.coerceAtLeast(6.dp)
+            }
             val isSelected = selectedDay == pt.dayOfMonth
-            val isPeak = pt.netExpenseCnyFen == maxExpense && pt.netExpenseCnyFen > 0L
+            val isPeak = pt.netExpenseCnyFen == maxExpense && !isZero
             val barColor = when {
                 isSelected -> palette.accent
+                isZero -> palette.divider
                 isPeak -> palette.accentSecondary
                 else -> palette.barIdle
             }
@@ -135,7 +152,7 @@ fun WeeklySpendBarChart(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth(0.72f)
-                        .height((60f * ratio).dp.coerceAtLeast(6.dp))
+                        .height(heightDp)
                         .clip(RoundedCornerShape(99.dp))
                         .background(barColor),
                 )
@@ -159,7 +176,7 @@ fun CategoryDonutChart(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalSilentPalette.current
-    val total = breakdowns.sumOf { it.netExpenseCnyFen }.coerceAtLeast(1L)
+    val total = breakdowns.fold(0.0) { acc, it -> acc + it.netExpenseCnyFen.coerceAtLeast(0L).toDouble() }.coerceAtLeast(1.0)
     val selected = breakdowns.firstOrNull { it.categoryId == selectedCategoryId }
 
     Box(
@@ -185,7 +202,7 @@ fun CategoryDonutChart(
             var startAngle = -90f
             breakdowns.forEach { item ->
                 if (item.netExpenseCnyFen > 0L) {
-                    val sweep = (item.netExpenseCnyFen.toFloat() / total.toFloat()) * 360f
+                    val sweep = ((item.netExpenseCnyFen.toDouble() / total) * 360.0).toFloat()
                     val gap = if (breakdowns.size > 1) 4f else 0f
                     val cat = UiCategories.byId(item.categoryId)
                     val isDimmed = selectedCategoryId != null && selectedCategoryId != item.categoryId
@@ -214,7 +231,7 @@ fun CategoryDonutChart(
             )
             Text(
                 text = if (selected != null) {
-                    "${((selected.netExpenseCnyFen * 100) / total)}%"
+                    "${((selected.netExpenseCnyFen.toDouble() / total) * 100.0).toInt()}%"
                 } else {
                     "${breakdowns.size} 分类"
                 },

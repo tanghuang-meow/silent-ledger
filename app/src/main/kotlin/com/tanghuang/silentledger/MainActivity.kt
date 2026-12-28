@@ -6,12 +6,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import com.tanghuang.silentledger.data.LedgerUiController
+import androidx.activity.viewModels
+import com.tanghuang.silentledger.data.LedgerViewModel
 import com.tanghuang.silentledger.ui.SilentLedgerApp
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var controller: LedgerUiController
+    // Retained cleanly across dark mode toggles & configuration changes (A09)
+    private val viewModel: LedgerViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -19,13 +21,8 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
-        val app = application as SilentLedgerApplication
-        controller = LedgerUiController(
-            appContext = applicationContext,
-            repository = app.repository,
-        )
         setContent {
-            SilentLedgerApp(controller = controller)
+            SilentLedgerApp(viewModel = viewModel)
         }
     }
 }

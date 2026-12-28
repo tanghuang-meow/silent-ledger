@@ -14,6 +14,7 @@ import com.tanghuang.silentledger.service.SilentAccessibilityService
 
 data class VivoHealthStatus(
     val isAccessibilityEnabled: Boolean,
+    val isAccessibilityConnected: Boolean,
     val isSmsGranted: Boolean,
     val isIgnoringBatteryOpt: Boolean,
     val deviceManufacturer: String,
@@ -26,6 +27,7 @@ object VivoSystemHelper {
         val manufacturer = Build.MANUFACTURER.orEmpty()
         return VivoHealthStatus(
             isAccessibilityEnabled = isAccessibilityServiceEnabled(context),
+            isAccessibilityConnected = SilentAccessibilityService.isConnected.value,
             isSmsGranted = isSmsPermissionGranted(context),
             isIgnoringBatteryOpt = isIgnoringBatteryOptimizations(context),
             deviceManufacturer = manufacturer.ifBlank { "Android" },
@@ -35,12 +37,15 @@ object VivoSystemHelper {
     }
 
     fun isAccessibilityServiceEnabled(context: Context): Boolean {
-        val expected = ComponentName(context, SilentAccessibilityService::class.java).flattenToString()
+        val expected = ComponentName(context, SilentAccessibilityService::class.java)
         val enabled = Settings.Secure.getString(
             context.contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
         ) ?: return false
-        return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+        return enabled.split(':').any { raw ->
+            val parsed = ComponentName.unflattenFromString(raw.trim())
+            parsed == expected
+        }
     }
 
     fun isSmsPermissionGranted(context: Context): Boolean =
@@ -52,25 +57,22 @@ object VivoSystemHelper {
         return pm.isIgnoringBatteryOptimizations(context.packageName)
     }
 
-    fun openAccessibilitySettings(context: Context) {
-        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { context.startActivity(intent) }
-    }
+    fun openAccessibilitySettings(context: Context): Boolean =
+        launchSafe(context, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
 
-    fun openBatteryOptimizationSettings(context: Context) {
-        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        runCatching { context.startActivity(intent) }
-    }
+    fun openBatteryOptimizationSettings(context: Context): Boolean =
+        launchSafe(context, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
 
-    fun openAppDetailsSettings(context: Context) {
+    fun openAppDetailsSettings(context: Context): Boolean {
         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", context.packageName, null)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(intent) }
+        return launchSafe(context, intent)
     }
+
+    private fun launchSafe(context: Context, intent: Intent): Boolean =
+        runCatching {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+        }.isSuccess
 }

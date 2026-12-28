@@ -16,6 +16,7 @@
     <application
         android:name=".SilentLedgerApplication"
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher_happy"
         android:roundIcon="@mipmap/ic_launcher_happy_round"
         android:label="@string/app_name"

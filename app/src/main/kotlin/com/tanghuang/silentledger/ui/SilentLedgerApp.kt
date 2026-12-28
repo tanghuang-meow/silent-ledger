@@ -26,7 +26,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -41,7 +40,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.tanghuang.silentledger.data.LedgerUiController
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.tanghuang.silentledger.data.LedgerViewModel
 import com.tanghuang.silentledger.ui.screens.AnalyticsScreen
 import com.tanghuang.silentledger.ui.screens.DashboardScreen
 import com.tanghuang.silentledger.ui.screens.ReviewScreen
@@ -61,15 +61,15 @@ enum class AppTab(val label: String) {
 }
 
 @Composable
-fun SilentLedgerApp(controller: LedgerUiController) {
-    val state by controller.uiState.collectAsState()
+fun SilentLedgerApp(viewModel: LedgerViewModel) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
     var currentTab by rememberSaveable { mutableStateOf(AppTab.DASHBOARD) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                controller.refreshVivoHealth()
+                viewModel.onAppResumed()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -79,7 +79,7 @@ fun SilentLedgerApp(controller: LedgerUiController) {
     LaunchedEffect(state.statusBannerMessage) {
         if (state.statusBannerMessage != null) {
             delay(3600L)
-            controller.dismissBanner()
+            viewModel.dismissBanner()
         }
     }
 
@@ -106,57 +106,60 @@ fun SilentLedgerApp(controller: LedgerUiController) {
                 when (currentTab) {
                     AppTab.DASHBOARD -> DashboardScreen(
                         state = state,
-                        observeSourcesForEntry = controller::observeSourcesForEntry,
-                        previewRuleForEntry = controller::previewRuleForEntry,
+                        observeSourcesForEntry = viewModel::observeSourcesForEntry,
+                        previewRuleForEntry = viewModel::previewRuleForEntry,
+                        onShiftMonth = viewModel::shiftMonth,
                         onOpenReview = { currentTab = AppTab.REVIEW },
                         onOpenSettings = { currentTab = AppTab.SETTINGS },
-                        onSeedSampleData = controller::seedSampleDataForPreview,
-                        onUpdateEntryCategory = controller::updateEntryCategory,
-                        onLinkRefundToExpense = controller::linkRefundToExpense,
-                        onDeleteEntry = controller::softDeleteEntry,
-                        onAddManualEntry = controller::addManualEntry,
+                        onSeedSampleData = viewModel::seedSampleDataForPreview,
+                        onUpdateEntryCategory = viewModel::updateEntryCategory,
+                        onLinkRefundToExpense = viewModel::linkRefundToExpense,
+                        onDeleteEntry = viewModel::softDeleteEntry,
+                        onAddManualEntry = viewModel::addManualEntry,
                         bottomPadding = contentBottom,
                     )
 
                     AppTab.ANALYTICS -> AnalyticsScreen(
                         state = state,
-                        onShiftMonth = controller::shiftMonth,
+                        onShiftMonth = viewModel::shiftMonth,
                         bottomPadding = contentBottom,
                     )
 
                     AppTab.REVIEW -> ReviewScreen(
                         state = state,
-                        onMergeDuplicate = controller::mergeDuplicateCandidate,
-                        onKeepBothDuplicate = controller::keepBothDuplicateCandidate,
-                        onDeferDuplicate = controller::deferDuplicateCandidate,
-                        onToggleRule = controller::toggleRule,
-                        onApplyRuleToHistory = controller::applyRuleToHistory,
-                        onDeleteRule = controller::deleteRule,
-                        onToggleIgnoreRule = controller::toggleIgnoreRule,
-                        onAddIgnoreRule = controller::addIgnoreRule,
-                        onDeleteIgnoreRule = controller::deleteIgnoreRule,
-                        onRestoreIgnoredEntry = controller::restoreIgnoredEntry,
-                        onImportStatement = controller::importOfficialStatement,
+                        onMergeDuplicate = viewModel::mergeDuplicateCandidate,
+                        onKeepBothDuplicate = viewModel::keepBothDuplicateCandidate,
+                        onDeferDuplicate = viewModel::deferDuplicateCandidate,
+                        onToggleRule = viewModel::toggleRule,
+                        onApplyRuleToHistory = viewModel::applyRuleToHistory,
+                        onDeleteRule = viewModel::deleteRule,
+                        onToggleIgnoreRule = viewModel::toggleIgnoreRule,
+                        onAddIgnoreRule = viewModel::addIgnoreRule,
+                        onDeleteIgnoreRule = viewModel::deleteIgnoreRule,
+                        onRestoreIgnoredEntry = viewModel::restoreIgnoredEntry,
+                        onImportStatementUri = viewModel::importOfficialStatement,
                         bottomPadding = contentBottom,
                     )
 
                     AppTab.SETTINGS -> SettingsScreen(
                         state = state,
-                        onSelectThemeMode = controller::setThemeMode,
-                        onSelectWeatherLocationMode = controller::setWeatherLocationMode,
-                        onLocationPermissionUpdated = controller::onLocationPermissionUpdated,
-                        onSelectCity = controller::selectCity,
-                        onSearchCities = controller::searchCities,
-                        onRefreshWeather = { controller.refreshWeather(force = true) },
-                        onPreviewWeather = controller::setPreviewWeather,
-                        onUpdateBudget = controller::updateMonthlyBudget,
-                        onAddFixedExpense = controller::addFixedExpense,
-                        onToggleFixedExpense = controller::toggleFixedExpense,
-                        onDeleteFixedExpense = controller::deleteFixedExpense,
-                        onRefreshVivoHealth = controller::refreshVivoHealth,
-                        onSeedSampleData = controller::seedSampleDataForPreview,
-                        onExportJson = controller::exportBackupJson,
-                        onImportJson = controller::importBackupJson,
+                        onSelectThemeMode = viewModel::setThemeMode,
+                        onSetNetworkWeatherEnabled = viewModel::setNetworkWeatherEnabled,
+                        onSelectWeatherLocationMode = viewModel::setWeatherLocationMode,
+                        onLocationPermissionUpdated = viewModel::onLocationPermissionUpdated,
+                        onSelectCity = viewModel::selectCity,
+                        onSearchCities = viewModel::searchCities,
+                        onRefreshWeather = { viewModel.refreshWeather(force = true) },
+                        onPreviewWeather = viewModel::setPreviewWeather,
+                        onUpdateBudget = viewModel::updateMonthlyBudget,
+                        onAddFixedExpense = viewModel::addFixedExpense,
+                        onToggleFixedExpense = viewModel::toggleFixedExpense,
+                        onDeleteFixedExpense = viewModel::deleteFixedExpense,
+                        onRefreshVivoHealth = viewModel::refreshVivoHealth,
+                        onSeedSampleData = viewModel::seedSampleDataForPreview,
+                        onExportBackupUri = viewModel::exportBackupToUri,
+                        onInspectBackupUri = viewModel::inspectBackupUri,
+                        onRestoreBackupUri = viewModel::restoreBackupFromUri,
                         bottomPadding = contentBottom,
                     )
                 }

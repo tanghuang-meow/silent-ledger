@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -37,7 +38,6 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -64,7 +64,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tanghuang.silentledger.core.model.CurrencyCode
 import com.tanghuang.silentledger.core.model.FixedExpenseItem
+import com.tanghuang.silentledger.data.BackupFilePreview
+import com.tanghuang.silentledger.data.LedgerViewModel
 import com.tanghuang.silentledger.data.SilentLedgerUiState
 import com.tanghuang.silentledger.service.CaptureDiagnostics
 import com.tanghuang.silentledger.ui.components.formatCnyFen
@@ -78,15 +81,14 @@ import com.tanghuang.silentledger.weather.CityOption
 import com.tanghuang.silentledger.weather.VisualThemeMode
 import com.tanghuang.silentledger.weather.WeatherCondition
 import com.tanghuang.silentledger.weather.WeatherLocationMode
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     state: SilentLedgerUiState,
     onSelectThemeMode: (VisualThemeMode) -> Unit,
+    onSetNetworkWeatherEnabled: (Boolean) -> Unit,
     onSelectWeatherLocationMode: (WeatherLocationMode) -> Unit,
     onLocationPermissionUpdated: () -> Unit,
     onSelectCity: (CityOption) -> Unit,
@@ -99,8 +101,9 @@ fun SettingsScreen(
     onDeleteFixedExpense: (String) -> Unit,
     onRefreshVivoHealth: () -> Unit,
     onSeedSampleData: () -> Unit,
-    onExportJson: suspend () -> String,
-    onImportJson: (String) -> Unit,
+    onExportBackupUri: (Uri) -> Unit,
+    onInspectBackupUri: suspend (Uri) -> BackupFilePreview?,
+    onRestoreBackupUri: (Uri) -> Unit,
     bottomPadding: PaddingValues,
 ) {
     val palette = LocalSilentPalette.current
@@ -110,7 +113,8 @@ fun SettingsScreen(
     var showCityDialog by remember { mutableStateOf(false) }
     var showBudgetDialog by remember { mutableStateOf(false) }
     var showAddFixedDialog by remember { mutableStateOf(false) }
-    var pendingRestoreJson by remember { mutableStateOf<String?>(null) }
+    var showSeedConfirm by remember { mutableStateOf(false) }
+    var pendingRestorePreview by remember { mutableStateOf<BackupFilePreview?>(null) }
 
     val smsPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -124,24 +128,12 @@ fun SettingsScreen(
         onLocationPermissionUpdated()
     }
 
-    val diagEnabled by CaptureDiagnostics.enabled.collectAsState()
-    val diagEntries by CaptureDiagnostics.entries.collectAsState()
-    var activeIcon by remember { mutableStateOf(AppIconManager.currentIcon(context)) }
-
+    // A05: Pass URI directly to ViewModel (no main-thread or Compose-retained giant strings)
     val backupExportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri: Uri? ->
         if (uri != null) {
-            coroutineScope.launch {
-                runCatching {
-                    val jsonText = onExportJson()
-                    withContext(Dispatchers.IO) {
-                        context.contentResolver.openOutputStream(uri)?.use { out ->
-                            out.write(jsonText.toByteArray(Charsets.UTF_8))
-                        }
-                    }
-                }
-            }
+            onExportBackupUri(uri)
         }
     }
 
@@ -150,17 +142,18 @@ fun SettingsScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             coroutineScope.launch {
-                val content = withContext(Dispatchers.IO) {
-                    runCatching {
-                        context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                    }.getOrNull()
-                }
-                if (!content.isNullOrBlank()) {
-                    pendingRestoreJson = content
+                val preview = onInspectBackupUri(uri)
+                if (preview == null) {
+                    Toast.makeText(context, "无法读取该备份文件信息", Toast.LENGTH_SHORT).show()
+                } else {
+                    pendingRestorePreview = preview
                 }
             }
         }
     }
+
+    val diagState by CaptureDiagnostics.state.collectAsState()
+    var activeIcon by remember { mutableStateOf(AppIconManager.currentIcon(context)) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -170,9 +163,9 @@ fun SettingsScreen(
             top = 12.dp,
             bottom = bottomPadding.calculateBottomPadding() + 92.dp,
         ),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item {
+        item(key = "settings_header") {
             Column {
                 Text(
                     text = "外观、天气与 vivo 保活",
@@ -181,7 +174,7 @@ fun SettingsScreen(
                     color = palette.textPrimary,
                 )
                 Text(
-                    text = "白天晴窗毛玻璃 (A) · 夜晚暗调微光 (C) · 零通知零浮窗",
+                    text = "浅色晴窗毛玻璃 (A) · 深色暗调微光 (C) · 零通知零浮窗",
                     fontSize = 12.sp,
                     color = palette.textMuted,
                 )
@@ -189,7 +182,7 @@ fun SettingsScreen(
         }
 
         // 1. A+C Theme & Live Weather Studio
-        item {
+        item(key = "settings_weather") {
             AdaptiveSurfaceCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -206,22 +199,41 @@ fun SettingsScreen(
                         Text(
                             text = "当前：${state.weather.cityName} · ${state.weather.condition.labelZh} ${state.weather.temperatureC}°C" +
                                 when {
+                                    !state.networkWeatherEnabled -> "（已关闭联网）"
                                     state.weather.fromDeviceLocation && state.weather.isLiveFromNetwork -> "（定位实况）"
                                     state.weather.isLiveFromNetwork -> "（手动城市实况）"
-                                    else -> "（离线兜底）"
+                                    else -> "（离线状态）"
                                 },
                             fontSize = 12.sp,
                             color = palette.textSecondary,
                         )
                     }
                     Row {
-                        TextButton(onClick = { showCityDialog = true }) {
-                            Text("换城市")
-                        }
-                        IconButton(onClick = onRefreshWeather, enabled = !state.isRefreshingWeather) {
+                        TextButton(onClick = { showCityDialog = true }) { Text("换城市") }
+                        IconButton(
+                            onClick = onRefreshWeather,
+                            enabled = !state.isRefreshingWeather && state.networkWeatherEnabled,
+                        ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = "刷新天气", tint = palette.textPrimary)
                         }
                     }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "允许联网拉取城市天气", fontSize = 13.sp, color = palette.textPrimary)
+                        Text(
+                            text = "仅向 Open-Meteo 发送约 1 公里精度坐标或搜索词；账本永不联网",
+                            fontSize = 11.sp,
+                            color = palette.textMuted,
+                        )
+                    }
+                    Switch(checked = state.networkWeatherEnabled, onCheckedChange = onSetNetworkWeatherEnabled)
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -235,7 +247,7 @@ fun SettingsScreen(
                     }
                 }
 
-                if (state.weatherLocationMode == WeatherLocationMode.DEVICE_LOCATION && !state.hasLocationPermission) {
+                if (state.networkWeatherEnabled && state.weatherLocationMode == WeatherLocationMode.DEVICE_LOCATION && !state.hasLocationPermission) {
                     Spacer(modifier = Modifier.height(8.dp))
                     OutlinedButton(
                         onClick = { locationPermissionLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION) },
@@ -255,10 +267,7 @@ fun SettingsScreen(
                             .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        RadioButton(
-                            selected = state.themeMode == mode,
-                            onClick = { onSelectThemeMode(mode) },
-                        )
+                        RadioButton(selected = state.themeMode == mode, onClick = { onSelectThemeMode(mode) })
                         Column {
                             Text(text = mode.labelZh, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
                             Text(text = mode.subtitleZh, fontSize = 11.sp, color = palette.textMuted)
@@ -267,11 +276,7 @@ fun SettingsScreen(
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
-                Text(
-                    text = "一键试看实时天气背景动画",
-                    fontSize = 12.sp,
-                    color = palette.textSecondary,
-                )
+                Text(text = "一键试看实时天气背景动画", fontSize = 12.sp, color = palette.textSecondary)
                 Spacer(modifier = Modifier.height(6.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     FilterChip(
@@ -290,8 +295,8 @@ fun SettingsScreen(
             }
         }
 
-        // 1.5 Switchable OC Launcher Icon Picker (3 options via activity-alias)
-        item {
+        // 1.5 Switchable OC Launcher Icon Picker (3 options)
+        item(key = "settings_icons") {
             AdaptiveSurfaceCard {
                 Text(
                     text = "桌面图标切换（3 款 OC）",
@@ -306,10 +311,7 @@ fun SettingsScreen(
                     color = palette.textMuted,
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     AppIconOption.entries.forEach { option ->
                         val isSelected = activeIcon == option
                         val shape = RoundedCornerShape(18.dp)
@@ -329,16 +331,10 @@ fun SettingsScreen(
                                     }
                                 }
                                 .border(
-                                    border = if (isSelected) {
-                                        BorderStroke(2.dp, palette.accent)
-                                    } else {
-                                        BorderStroke(0.8.dp, palette.cardBorder)
-                                    },
+                                    border = if (isSelected) BorderStroke(2.dp, palette.accent) else BorderStroke(0.8.dp, palette.cardBorder),
                                     shape = shape,
                                 )
-                                .background(
-                                    if (isSelected) palette.accent.copy(alpha = 0.12f) else palette.cardSecondaryFill,
-                                )
+                                .background(if (isSelected) palette.accent.copy(alpha = 0.12f) else palette.cardSecondaryFill)
                                 .padding(8.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
@@ -369,8 +365,8 @@ fun SettingsScreen(
             }
         }
 
-        // 2. vivo OriginOS One-Stop Permissions & Keep-Alive Wizard
-        item {
+        // 2. vivo OriginOS Keep-Alive Wizard (honest live connection state + safe Intent launch, A21)
+        item(key = "settings_vivo") {
             val h = state.vivoHealth
             AdaptiveSurfaceCard {
                 Text(
@@ -381,20 +377,33 @@ fun SettingsScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "当前设备：${h.deviceManufacturer} · 无需开启任何 App 通知，也无需悬浮窗权限。",
+                    text = "当前设备：${h.deviceManufacturer} · 无需开启任何 App 通知或悬浮窗权限。",
                     fontSize = 12.sp,
                     color = palette.textMuted,
                 )
 
                 Spacer(modifier = Modifier.height(12.dp))
+                val a11yLabel = when {
+                    h.isAccessibilityEnabled && h.isAccessibilityConnected -> "运行中"
+                    h.isAccessibilityEnabled -> "已开待连接"
+                    else -> "去开启"
+                }
                 PermissionCheckRow(
-                    title = "1. 无障碍服务（抓微信/支付宝/京东/美团/抖音支付页）",
-                    subtitle = "仅监听上述 5 类 App 的实时支付成功页，严格拦截历史账单页，绝不读聊天内容",
-                    granted = h.isAccessibilityEnabled,
-                    actionLabel = if (h.isAccessibilityEnabled) "已开启" else "去开启",
-                    onAction = { VivoSystemHelper.openAccessibilitySettings(context) },
+                    title = "1. 无障碍服务（抓微信/支付宝/京东/美团/抖音）",
+                    subtitle = if (h.isAccessibilityEnabled && !h.isAccessibilityConnected) {
+                        "开关已启用但服务尚未连接，请在系统无障碍页关闭后重新打开"
+                    } else {
+                        "仅监听上述 5 类 App 的实时支付成功页，严格拦截历史账单页"
+                    },
+                    granted = h.isAccessibilityEnabled && h.isAccessibilityConnected,
+                    actionLabel = a11yLabel,
+                    onAction = {
+                        if (!VivoSystemHelper.openAccessibilitySettings(context)) {
+                            Toast.makeText(context, "请手动前往：系统设置 → 快捷与辅助 → 无障碍", Toast.LENGTH_LONG).show()
+                        }
+                    },
                 )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = palette.divider)
+                Spacer(modifier = Modifier.height(10.dp))
                 PermissionCheckRow(
                     title = "2. 短信读取权限（仅解析境外银行动账）",
                     subtitle = "验证码/广告/国内营销短信会被引擎立即丢弃，不留原短信",
@@ -402,18 +411,26 @@ fun SettingsScreen(
                     actionLabel = if (h.isSmsGranted) "已授权" else "授权",
                     onAction = { smsPermissionLauncher.launch(Manifest.permission.RECEIVE_SMS) },
                 )
-                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = palette.divider)
+                Spacer(modifier = Modifier.height(10.dp))
                 PermissionCheckRow(
-                    title = "3. 后台防杀保活（vivo 高耗电 + 自启动）",
-                    subtitle = "OriginOS 建议开启“允许后台高耗电”、自启动，并在最近任务下滑加锁",
+                    title = "3. 系统电池优化白名单（Android 层）",
+                    subtitle = "仅代表系统电池白名单；vivo 自启动与“允许后台高耗电”需在应用详情页手动开启",
                     granted = h.isIgnoringBatteryOpt,
-                    actionLabel = "去设置",
-                    onAction = { VivoSystemHelper.openAppDetailsSettings(context) },
+                    actionLabel = if (h.isIgnoringBatteryOpt) "已加白" else "去设置",
+                    onAction = {
+                        if (!VivoSystemHelper.openAppDetailsSettings(context)) {
+                            Toast.makeText(context, "请手动前往：系统设置 → 应用 → 静记 → 耗电管理", Toast.LENGTH_LONG).show()
+                        }
+                    },
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
                 OutlinedButton(
-                    onClick = { VivoSystemHelper.openBatteryOptimizationSettings(context) },
+                    onClick = {
+                        if (!VivoSystemHelper.openBatteryOptimizationSettings(context)) {
+                            Toast.makeText(context, "请手动前往：系统设置 → 电池 → 后台耗电管理", Toast.LENGTH_LONG).show()
+                        }
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text("打开系统电池优化白名单", fontSize = 12.sp)
@@ -421,8 +438,8 @@ fun SettingsScreen(
             }
         }
 
-        // 3. Monthly Budget & Fixed Expenses
-        item {
+        // 3. Monthly Budget & Fixed Expenses (virtualized items)
+        item(key = "settings_budget_header") {
             AdaptiveSurfaceCard(secondary = true) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -444,33 +461,8 @@ fun SettingsScreen(
                             color = palette.textMuted,
                         )
                     }
-                    TextButton(onClick = { showBudgetDialog = true }) {
-                        Text("设置")
-                    }
+                    TextButton(onClick = { showBudgetDialog = true }) { Text("设置") }
                 }
-
-                Spacer(modifier = Modifier.height(8.dp))
-                state.fixedExpenses.forEachIndexed { idx, item ->
-                    if (idx > 0) HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = palette.divider)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(text = item.title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                            Text(
-                                text = "${formatCnyFen(item.amountCnyFen)} · 每月 ${item.dueDayOfMonth} 日",
-                                fontSize = 11.sp,
-                                color = palette.textMuted,
-                            )
-                        }
-                        Switch(checked = item.enabled, onCheckedChange = { onToggleFixedExpense(item) })
-                        IconButton(onClick = { onDeleteFixedExpense(item.id) }) {
-                            Icon(Icons.Rounded.Delete, contentDescription = "删除", tint = palette.textMuted)
-                        }
-                    }
-                }
-
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedButton(onClick = { showAddFixedDialog = true }, modifier = Modifier.fillMaxWidth()) {
                     Text("+ 添加固定月付项（房租 / 宽带 / 话费）", fontSize = 12.sp)
@@ -478,8 +470,27 @@ fun SettingsScreen(
             }
         }
 
-        // 4. Local Data Sovereignty & Full Backup/Restore
-        item {
+        items(items = state.fixedExpenses, key = { "fixed_${it.id}" }) { item ->
+            AdaptiveSurfaceCard(secondary = true, cornerRadius = 16.dp, contentPadding = 12.dp) {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = item.title, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = palette.textPrimary)
+                        Text(
+                            text = "${formatCnyFen(item.amountCnyFen)} · 每月 ${item.dueDayOfMonth} 日",
+                            fontSize = 11.sp,
+                            color = palette.textMuted,
+                        )
+                    }
+                    Switch(checked = item.enabled, onCheckedChange = { onToggleFixedExpense(item) })
+                    IconButton(onClick = { onDeleteFixedExpense(item.id) }) {
+                        Icon(Icons.Rounded.Delete, contentDescription = "删除", tint = palette.textMuted)
+                    }
+                }
+            }
+        }
+
+        // 4. Local Data Sovereignty & Backup/Restore (A05, A07, A17)
+        item(key = "settings_backup") {
             AdaptiveSurfaceCard(secondary = true) {
                 Text(
                     text = "纯本地全量备份与恢复",
@@ -489,7 +500,7 @@ fun SettingsScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "备份为本地明文 JSON，含账单、多来源凭证、规则、预算与复核记忆；记账数据永不上传云端。",
+                    text = "备份为本地明文 JSON（恢复上限 32 MiB，恢复前自动保存一份本地快照）。若保存到云盘目录，外部文档应用可能会同步该明文文件。",
                     fontSize = 12.sp,
                     color = palette.textMuted,
                 )
@@ -497,26 +508,30 @@ fun SettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(
                         onClick = { backupExportLauncher.launch("silent-ledger-backup.json") },
+                        enabled = !state.isBusy,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("导出备份", fontSize = 12.sp)
+                        Text(if (state.isBusy) "处理中..." else "导出备份", fontSize = 12.sp)
                     }
                     OutlinedButton(
                         onClick = { backupImportLauncher.launch(arrayOf("application/json", "text/*", "*/*")) },
+                        enabled = !state.isBusy,
                         modifier = Modifier.weight(1f),
                     ) {
                         Text("从备份恢复", fontSize = 12.sp)
                     }
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-                TextButton(onClick = onSeedSampleData, modifier = Modifier.fillMaxWidth()) {
-                    Text("写入体验测试样例（测试图表 / 双来源合并 / 外币 / 退款冲减）", fontSize = 11.sp)
+                if (state.canSeedSampleData) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TextButton(onClick = { showSeedConfirm = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text("仅空账本可用：写入体验测试样例", fontSize = 11.sp)
+                    }
                 }
             }
         }
 
-        // 5. Opt-in RAM-only Capture Diagnostics (default OFF)
-        item {
+        // 5. Privacy-Strict Opt-in RAM-only Capture Diagnostics (A11)
+        item(key = "settings_diag") {
             AdaptiveSurfaceCard(secondary = true) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -531,23 +546,20 @@ fun SettingsScreen(
                             color = palette.textPrimary,
                         )
                         Text(
-                            text = "开启后临时记录最近 15 次解析原因与白名单标题（不含金额、商户或任何屏幕原文），不落盘不联网；关闭即清空。",
+                            text = "仅临时记录最近 15 次允许列表应用、节点数、阶段、固定原因与白名单标题（绝不含窗口类名、金额、商户或任何屏幕原文），关闭即清空。",
                             fontSize = 11.sp,
                             color = palette.textMuted,
                         )
                     }
                     Switch(
-                        checked = diagEnabled,
+                        checked = diagState.enabled,
                         onCheckedChange = { CaptureDiagnostics.setEnabled(it) },
                     )
                 }
 
-                if (diagEnabled) {
+                if (diagState.enabled) {
                     Spacer(modifier = Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
                                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -555,27 +567,23 @@ fun SettingsScreen(
                                 Toast.makeText(context, "已复制脱敏诊断摘要", Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier.weight(1f),
-                        ) {
-                            Text("复制脱敏诊断", fontSize = 12.sp)
-                        }
-                        OutlinedButton(onClick = { CaptureDiagnostics.clear() }) {
-                            Text("清空", fontSize = 12.sp)
-                        }
+                        ) { Text("复制脱敏诊断", fontSize = 12.sp) }
+                        OutlinedButton(onClick = { CaptureDiagnostics.clear() }) { Text("清空", fontSize = 12.sp) }
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
-                    if (diagEntries.isEmpty()) {
+                    if (diagState.entries.isEmpty()) {
                         Text(
                             text = "暂无诊断记录。请保持开关开启，去微信/支付宝/美团完成一次小额支付后回来查看。",
                             fontSize = 11.sp,
                             color = palette.textMuted,
                         )
                     } else {
-                        diagEntries.take(8).forEachIndexed { idx, entry ->
-                            if (idx > 0) HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = palette.divider)
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        diagState.entries.take(10).forEach { entry ->
+                            val writeInfo = entry.writeResult?.let { " · 写入:$it" }.orEmpty()
+                            Column(modifier = Modifier.padding(vertical = 4.dp)) {
                                 Text(
-                                    text = "${entry.appLabel} (${entry.windowClass}) · ${entry.nodeCount}节点 · ${entry.stage}",
+                                    text = "${entry.appLabel} · ${entry.nodeCount}节点 · ${entry.stage}$writeInfo",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = palette.textPrimary,
@@ -584,7 +592,6 @@ fun SettingsScreen(
                                     text = "原因：${entry.reason} · 标题：${entry.heading}",
                                     fontSize = 10.sp,
                                     color = palette.textMuted,
-                                    maxLines = 2,
                                 )
                             }
                         }
@@ -606,25 +613,48 @@ fun SettingsScreen(
         )
     }
 
+    // A06: Exact Money parsing for monthly budget, preserving existing fen
     if (showBudgetDialog) {
-        var budgetYuan by remember { mutableStateOf(((state.monthlyBudgetCnyFen ?: 450_000L) / 100L).toString()) }
+        var budgetText by remember {
+            mutableStateOf(state.monthlyBudgetCnyFen?.let { LedgerViewModel.formatFenPlain(it) }.orEmpty())
+        }
+        var budgetError by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { showBudgetDialog = false },
             title = { Text("设置 ${state.selectedMonth} 月总预算（元）") },
             text = {
-                OutlinedTextField(
-                    value = budgetYuan,
-                    onValueChange = { budgetYuan = it.filter { ch -> ch.isDigit() } },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    label = { Text("留空则清除预算，例如 4500") },
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = budgetText,
+                        onValueChange = {
+                            budgetText = it
+                            budgetError = null
+                        },
+                        isError = budgetError != null,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        label = { Text("支持两位小数，留空则清除预算") },
+                    )
+                    if (budgetError != null) {
+                        Text(text = budgetError.orEmpty(), fontSize = 11.sp, color = palette.warning)
+                    }
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val yuan = budgetYuan.toLongOrNull()
-                    onUpdateBudget(yuan?.let { it * 100L })
-                    showBudgetDialog = false
+                    val trimmed = budgetText.trim()
+                    if (trimmed.isEmpty()) {
+                        onUpdateBudget(null)
+                        showBudgetDialog = false
+                    } else {
+                        val money = LedgerViewModel.parseMoneyStrict(trimmed, CurrencyCode.CNY)
+                        if (money == null) {
+                            budgetError = "请输入有效的非负金额（最多 2 位小数）"
+                        } else {
+                            onUpdateBudget(money.amountMinor)
+                            showBudgetDialog = false
+                        }
+                    }
                 }) { Text("保存") }
             },
             dismissButton = {
@@ -633,28 +663,30 @@ fun SettingsScreen(
         )
     }
 
+    // A06: Exact Money parsing for fixed expenses (never Double*100 truncation!) + dueDay 1..31
     if (showAddFixedDialog) {
         var title by remember { mutableStateOf("") }
-        var amountYuan by remember { mutableStateOf("") }
-        var dueDay by remember { mutableStateOf("28") }
+        var amountText by remember { mutableStateOf("") }
+        var dueDayText by remember { mutableStateOf("28") }
         var keyword by remember { mutableStateOf("") }
+        var formError by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { showAddFixedDialog = false },
             title = { Text("添加固定开销预留") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("名称（如房租/话费）") }, singleLine = true)
+                    OutlinedTextField(value = title, onValueChange = { title = it; formError = null }, label = { Text("名称（如房租/话费）") }, singleLine = true)
                     OutlinedTextField(
-                        value = amountYuan,
-                        onValueChange = { amountYuan = it },
-                        label = { Text("金额（元）") },
+                        value = amountText,
+                        onValueChange = { amountText = it; formError = null },
+                        label = { Text("金额（元，如 19.99）") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
                     )
                     OutlinedTextField(
-                        value = dueDay,
-                        onValueChange = { dueDay = it.filter { ch -> ch.isDigit() } },
-                        label = { Text("每月扣款日 (1-28)") },
+                        value = dueDayText,
+                        onValueChange = { dueDayText = it.filter { ch -> ch.isDigit() }; formError = null },
+                        label = { Text("每月扣款日 (1-31)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                     )
@@ -664,15 +696,24 @@ fun SettingsScreen(
                         label = { Text("实付匹配商户词（可选，付完自动解冻）") },
                         singleLine = true,
                     )
+                    if (formError != null) {
+                        Text(text = formError.orEmpty(), fontSize = 11.sp, color = palette.warning)
+                    }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val fen = ((amountYuan.toDoubleOrNull() ?: 0.0) * 100).toLong()
-                    if (title.isNotBlank() && fen > 0L) {
-                        onAddFixedExpense(title, fen, dueDay.toIntOrNull() ?: 28, keyword)
+                    val money = LedgerViewModel.parseMoneyStrict(amountText, CurrencyCode.CNY)
+                    val dueDay = dueDayText.toIntOrNull()
+                    when {
+                        title.isBlank() -> formError = "请输入固定项名称"
+                        money == null || money.amountMinor <= 0L -> formError = "请输入有效正数金额（最多 2 位小数）"
+                        dueDay == null || dueDay !in 1..31 -> formError = "扣款日请输入 1 至 31"
+                        else -> {
+                            onAddFixedExpense(title, money.amountMinor, dueDay, keyword)
+                            showAddFixedDialog = false
+                        }
                     }
-                    showAddFixedDialog = false
                 }) { Text("添加") }
             },
             dismissButton = {
@@ -681,20 +722,40 @@ fun SettingsScreen(
         )
     }
 
-    val restoreCandidate = pendingRestoreJson
-    if (restoreCandidate != null) {
+    if (showSeedConfirm) {
         AlertDialog(
-            onDismissRequest = { pendingRestoreJson = null },
-            title = { Text("确认从备份恢复？") },
-            text = { Text("恢复备份将在单个事务中原子替换当前全部本地账本、规则与预算数据。建议先导出当前备份再继续。") },
+            onDismissRequest = { showSeedConfirm = false },
+            title = { Text("写入体验样例？") },
+            text = { Text("仅在空账本时允许写入演示数据，用于快速预览图表、外币折算与隔离区效果。") },
             confirmButton = {
                 TextButton(onClick = {
-                    onImportJson(restoreCandidate)
-                    pendingRestoreJson = null
+                    onSeedSampleData()
+                    showSeedConfirm = false
+                }) { Text("确认写入") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSeedConfirm = false }) { Text("取消") }
+            },
+        )
+    }
+
+    val preview = pendingRestorePreview
+    if (preview != null) {
+        val sizeText = if (preview.sizeBytes > 0L) "（约 ${preview.sizeBytes / 1024} KB）" else ""
+        AlertDialog(
+            onDismissRequest = { pendingRestorePreview = null },
+            title = { Text("确认从备份恢复？") },
+            text = {
+                Text("文件：${preview.fileName}$sizeText\n\n恢复将在单个事务中原子替换全部本地账本、规则与预算。恢复前系统会自动保留一份当前账本的本地安全快照。")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onRestoreBackupUri(preview.uri)
+                    pendingRestorePreview = null
                 }) { Text("确认替换恢复") }
             },
             dismissButton = {
-                TextButton(onClick = { pendingRestoreJson = null }) { Text("取消") }
+                TextButton(onClick = { pendingRestorePreview = null }) { Text("取消") }
             },
         )
     }
@@ -747,13 +808,13 @@ private fun CityPickerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("选择天气城市（无需定位）") },
+        title = { Text("选择天气城市（也可使用自动定位）") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    label = { Text("搜索城市名，如 杭州 / 东京") },
+                    label = { Text("搜索城市名，如 南通 / 杭州 / 东京") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )

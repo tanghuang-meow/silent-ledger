@@ -12,6 +12,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -130,18 +131,22 @@ fun SilentLedgerTheme(
     isNightNocturne: Boolean,
     content: @Composable () -> Unit,
 ) {
-    val palette = buildSilentPalette(condition = condition, isNightNocturne = isNightNocturne)
-    val colorScheme = darkColorScheme(
-        primary = palette.accent,
-        onPrimary = Color(0xFF0A121C),
-        secondary = palette.accentSecondary,
-        background = palette.screenBase,
-        surface = if (isNightNocturne) Color(0xFF141924) else Color(0xFF1F3246),
-        onBackground = palette.textPrimary,
-        onSurface = palette.textPrimary,
-        onSurfaceVariant = palette.textMuted,
-        outline = palette.cardBorder,
-    )
+    val palette = remember(condition, isNightNocturne) {
+        buildSilentPalette(condition = condition, isNightNocturne = isNightNocturne)
+    }
+    val colorScheme = remember(palette) {
+        darkColorScheme(
+            primary = palette.accent,
+            onPrimary = Color(0xFF0A121C),
+            secondary = palette.accentSecondary,
+            background = palette.screenBase,
+            surface = if (palette.isNightNocturne) Color(0xFF141924) else Color(0xFF1F3246),
+            onBackground = palette.textPrimary,
+            onSurface = palette.textPrimary,
+            onSurfaceVariant = palette.textMuted,
+            outline = palette.cardBorder,
+        )
+    }
 
     CompositionLocalProvider(LocalSilentPalette provides palette) {
         MaterialTheme(
