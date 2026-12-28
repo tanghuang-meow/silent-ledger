@@ -39,12 +39,18 @@ internal object SmsAmounts {
     )
     private val domestic = Regex("""人民币|CNY|RMB|[0-9]\s*元|¥""", RegexOption.IGNORE_CASE)
     // Keep malformed grouping and extra decimal places together so Money rejects the whole field.
-    private const val DIGITS = """[0-9]+(?:[,.][0-9]+)*"""
+    // Long minor units need at most 19 significant digits. Bound the number of
+    // groups and use possessive quantifiers to avoid recursion on malformed bodies.
+    private const val DIGITS = """[0-9]++(?:[,.][0-9]++){0,20}+"""
     private val right = Regex("""^\s*[:=]?\s*[+\-]?\s*($DIGITS)(?![A-Za-z0-9]|[.,][0-9]|\s+[0-9]{3}\b)""")
     private val left = Regex("""(?<![\d.,:])(?<!\d\s)($DIGITS)\s*$""")
     private val settlement = Regex(
         """(?:折合|折算(?:为)?|折人民币|折为|约合|等值(?:于)?|合计人民币|equiv(?:alent)?\.?(?: to)?|CNY equivalent|RMB equivalent)""" +
-            """(?:金额|约|为|成|共|计|\s|:|=|人民币|RMB|CNY|¥)*([0-9]+(?:[,.][0-9]+)*)\s*(?:元|人民币|CNY|RMB)?""",
+            """(?:金额|约|为|成|共|计|\s|:|=|人民币|RMB|CNY|¥){0,16}($DIGITS)(?![.,][0-9]|\s+[0-9]{3}\b)\s*(?:元|人民币|CNY|RMB)?(?![a-zA-Z0-9])""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val followingBalance = Regex(
+        """^\s*(?:为|是|乃|is|as)?\s*(?:当前|账户|可用|剩余|账面|账户可用)?(?:余额|额度|限额|available\b|balance\b|remaining\b)""",
         RegexOption.IGNORE_CASE,
     )
     private val settlementMarker = Regex(
@@ -68,6 +74,10 @@ internal object SmsAmounts {
             }
             val distance = maxOf(range.first - event.last, event.first - range.last)
             if (distance > 110) continue
+            if (range.last < event.first && followingBalance.containsMatchIn(
+                    text.substring(range.last + 1, event.first)
+                )
+            ) continue
             val context = if (range.first > event.last) {
                 text.substring(event.last + 1, range.first)
             } else {

@@ -204,4 +204,58 @@ class OverseasSmsTest {
         assertFalse(draft.toString().contains("7200元"))
         assertFalse(draft.toString().contains("01012345678"))
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = [
+        "境外消费USD12.34，折合人民币1e3元", "境外消费USD12，折合人民币1 234.56元",
+        "境外消费USD12，折合人民币120.50USD", "您的卡交易已取消，消费USD12.34",
+        "您的银行卡境外交易USD12.34已作废", "尾号1234的信用卡尚未扣款，支付USD12.34",
+        "支付USD5.00，短信验证 码 321654", "您的境外消费USD12，授权失败",
+        "银行卡消费USD12，交易未获批准", "您的卡消费USD12，交易拒付",
+        "您的卡拟消费USD12，请核实", "Card 1234 payment USD 15.99 was cancelled.",
+        "Card 1234 payment USD 15.99 was canceled.", "Your card purchase USD 8.50 was not processed.",
+        "Your payment USD 9 is awaiting approval.", "Use code 123456 to confirm a USD 19 purchase.",
+        "Your validation code is 654321 for a payment of USD18.99.", "Your OTP123456 for card payment USD22",
+        "USD 1,200.00 available balance. Your card purchase is complete.",
+        "美元990.00为当前余额，您本次消费人民币18元",
+        "本次境外消费USD12.00，原交易USD20.00，退款USD10.00",
+    ])
+    fun malformedSettlementsCredentialsAndUnpostedAlertsDoNotBecomeCharges(body: String) {
+        assertNull(parser.parse("95555", body, timestamp), body)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["+86 139 0000 0000", "139-0000-0000", "+1 202 555 0110", "008613900000000"])
+    fun signatureInPersonalMessageIsNotARecognizedSender(sender: String) {
+        assertNull(parser.parse(sender, "【招行】信用卡尾号1234消费USD12.34", timestamp))
+    }
+
+    @Test fun refundInstructionsDoNotInvertAPayment() {
+        val draft = requireNotNull(parser.parse("95555",
+            "尾号1001的信用卡境外消费USD12.80，商户：OPEN STORE。如需退款请联系商户。", timestamp))
+        assertEquals(EntryType.EXPENSE, draft.type)
+        assertEquals("OPEN STORE", draft.merchant)
+    }
+
+    @Test fun realRefundAmountWinsOverOriginalPurchaseAmount() {
+        val draft = requireNotNull(parser.parse("95555", "原消费USD49.95，本次退款USD10.00，商户：OPEN STORE", timestamp))
+        assertEquals(EntryType.REFUND, draft.type)
+        assertEquals(1000, draft.originalAmountMinor)
+    }
+
+    @Test fun aBalanceBeforeAnActualPaymentCannotOverrideThePrice() {
+        val draft = requireNotNull(parser.parse("95555", "USD 500.00 available balance. Your card was charged USD 10.00 at DELI.", timestamp))
+        assertEquals(1000, draft.originalAmountMinor)
+        assertEquals("DELI", draft.merchant)
+    }
+
+    @Test fun malformedLargeGroupingRemainsBounded() {
+        assertNull(parser.parse("95555", "消费USD1" + ",1".repeat(2000), timestamp))
+        assertNull(parser.parse("95555", "消费USD1.00，折合人民币" + "约".repeat(3700) + "1元", timestamp))
+    }
+
+    @Test fun transactionTimestampAcceptedByParserCanReachTheLedger() {
+        assertNull(parser.parse("95555", "境外消费USD3.00", Long.MAX_VALUE))
+        assertNull(parser.parse("95555", "境外消费JPY1，折合人民币92233720368547758.07元", timestamp))
+    }
 }
