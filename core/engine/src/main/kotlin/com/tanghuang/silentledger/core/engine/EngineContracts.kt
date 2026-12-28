@@ -30,7 +30,9 @@ data class ParseDiagnostic(
     val extractedMerchant: String?,
     val nodeCount: Int,
 ) {
-    override fun toString(): String = "ParseDiagnostic(reason=$reason, heading=$extractedHeading, nodes=$nodeCount)"
+    // copy() and public construction may receive arbitrary text from a bridge. Keep
+    // even those strings out of incidental logs. For opt-in UI use diagnose() directly.
+    override fun toString(): String = "ParseDiagnostic(matched=${draft != null}, nodes=$nodeCount)"
 }
 
 /** Runs the same stateless parsing path used by [CompositeAccessibilityParser]. */

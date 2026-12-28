@@ -294,4 +294,46 @@ class LedgerAnalyticsTest {
             engine.monthly(listOf(entry("a", Long.MAX_VALUE), entry("b", 1)), 2024, 2, today = today)
         }
     }
+
+    @Test fun fullForeignRefundAtLowerRateRestoresReservationAndKeepsActualCash() {
+        val purchase = entry("hotel", 7200, category = "home").copy(
+            currency = CurrencyCode.USD, originalAmountMinor = 1000, fxRateToCnyMicros = 7_200_000,
+        )
+        val refund = purchase.copy(
+            id = "return", type = EntryType.REFUND, linkedEntryId = purchase.id,
+            amountCnyFen = 6990, fxRateToCnyMicros = 6_990_000,
+            occurredAtEpochMs = entry("mar", 1, date = "2024-03-02").occurredAtEpochMs,
+        )
+        val entries = listOf(refund, purchase)
+        val fixed = rent.copy(amountCnyFen = 7200, matchMerchantKeyword = null)
+        val feb = engine.monthly(entries, 2024, 2, 9000, listOf(fixed), today)
+        assertEquals(0, feb.netExpenseCnyFen)
+        assertEquals(7200, feb.appliedRefundCnyFen)
+        assertEquals(7200, feb.safeBudget!!.unpaidFixedExpensesCnyFen)
+        assertEquals(6990, engine.monthly(entries, 2024, 3).cashInflowCnyFen)
+    }
+
+    @Test fun partialRefundsUseOneProportionalRoundingIndependentOfOrder() {
+        val buy = entry("buy", 22).copy(currency = CurrencyCode.USD, originalAmountMinor = 3)
+        fun refund(id: String) = buy.copy(id = id, type = EntryType.REFUND, linkedEntryId = buy.id,
+            amountCnyFen = 7, originalAmountMinor = 1)
+        val entries = listOf(buy, refund("a"), refund("b"))
+        for (order in listOf(entries, entries.reversed())) {
+            val month = engine.monthly(order, 2024, 2)
+            assertEquals(15, month.appliedRefundCnyFen)
+            assertEquals(7, month.netExpenseCnyFen)
+            assertEquals(14, month.cashInflowCnyFen)
+        }
+    }
+
+    @Test fun overlappingFixedMatchesCanUseBothPaymentsInsteadOfDoubleReserving() {
+        val generic = rent.copy(id = "generic", matchMerchantKeyword = null)
+        val named = rent.copy(id = "named")
+        val common = entry("a", 80000, merchant = "示例公寓", category = "home")
+        val dedicated = common.copy(id = "b", categoryId = "other")
+        val actual = budget(listOf(common, dedicated), listOf(generic, named))
+        assertTrue(actual.unpaidFixedItems.isEmpty())
+        assertEquals(40_000, actual.remainingSafeBudgetCnyFen)
+        assertEquals(listOf(generic), budget(listOf(common), listOf(generic, named)).unpaidFixedItems)
+    }
 }

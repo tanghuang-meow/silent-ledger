@@ -219,4 +219,26 @@ class CategoryRulesTest {
             assertThrows(IllegalArgumentException::class.java) { invalid.resolveFx() }
         }
     }
+
+    @Test fun repeatedQuickRuleEditsUpdateOneStableRuleWithoutOverwritingBroaderRules() {
+        val entry = LedgerEntry("id", EntryType.EXPENSE, 2400, amountCnyFen = 2400, merchant = "青禾面馆",
+            categoryId = "food", accountName = "示例卡", occurredAtEpochMs = 0, createdAtEpochMs = 0, updatedAtEpochMs = 1)
+        val a = engine.fromEntry(entry, nowEpochMs = 1)
+        val b = engine.fromEntry(entry.copy(categoryId = "daily"), nowEpochMs = 2)
+        assertEquals(a.id, b.id)
+        assertNotEquals(a.id, engine.fromEntry(entry, "青禾").id)
+        assertFalse(a.id.contains(entry.merchant))
+    }
+
+    @Test fun zeroReceiptsWithoutAQuoteDoNotThrowDuringRulePreview() {
+        val zero = draft.copy(originalAmountMinor = 0, explicitCnyFen = null)
+        assertEquals(1, engine.previewCount(rule.copy(maxAmountCnyFen = 0L), listOf(zero, draft)))
+        assertFalse(engine.matches(rule, zero.copy(type = EntryType.IGNORED, originalType = EntryType.EXPENSE)))
+    }
+
+    @Test fun exactPlaceholderCannotBecomeAQuickRuleForEveryUnknownWalletPayment() {
+        val entry = LedgerEntry("id", EntryType.EXPENSE, 2400, amountCnyFen = 2400, merchant = "支付宝消费",
+            categoryId = "food", accountName = "示例卡", occurredAtEpochMs = 0, createdAtEpochMs = 0, updatedAtEpochMs = 1)
+        assertThrows(IllegalArgumentException::class.java) { engine.fromEntry(entry) }
+    }
 }

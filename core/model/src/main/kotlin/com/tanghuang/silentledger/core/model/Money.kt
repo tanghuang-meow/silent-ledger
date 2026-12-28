@@ -82,6 +82,20 @@ data class FxConversionResult(
 object FxConverter {
     private val MICROS = BigDecimal(1_000_000L)
 
+    /** Snapshot an actual bank settlement without rounding the posted amount a second time. */
+    fun fromSettlement(money: Money, settlementCnyFen: Long): FxConversionResult {
+        require(money.amountMinor > 0 && settlementCnyFen > 0)
+        if (money.currency == CurrencyCode.CNY) {
+            require(money.amountMinor == settlementCnyFen)
+            return toCnyFen(money)
+        }
+        val micros = BigDecimal.valueOf(settlementCnyFen, 2).movePointRight(6)
+            .divide(BigDecimal.valueOf(money.amountMinor, money.currency.minorUnitDigits), 0, RoundingMode.HALF_UP)
+            .longValueExact()
+        require(micros > 0)
+        return FxConversionResult(settlementCnyFen, micros, "explicit-cny")
+    }
+
     fun toCnyFen(
         money: Money,
         rateToCnyMicros: Long = money.currency.defaultRateToCnyMicros,

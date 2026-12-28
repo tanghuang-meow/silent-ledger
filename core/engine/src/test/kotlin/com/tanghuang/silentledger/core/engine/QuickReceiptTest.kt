@@ -212,4 +212,53 @@ class QuickReceiptTest {
         assertNull(oversized.draft)
         assertTrue("超限" in oversized.reason)
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["等待买家付款", "等待用户支付", "支付未成功", "本次扣款失败", "交易已关闭", "本单已全额退款", "交易撤销", "未实际扣款"])
+    fun negativeOrReversedStateOverridesAStaleSuccessTitle(state: String) {
+        for (pkg in listOf(wx, ali, mt)) {
+            assertNull(diagnose(page(pkg, "支付成功", "实付19.90元", "示例茶店", state, "完成")).draft)
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["购买成功:领券立减", "支付成功：领取红包", "出券成功:下次购买", "支付成功2次", "支付成功:示例广告"])
+    fun promotionalTitleSuffixCannotAuthorizeAnUnrelatedPrice(title: String) {
+        assertNull(diagnose(page(mt, title, "¥19.90", "返回首页")).draft)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["优惠券1张", "本次可省2次", "会员价8折", "已售200份", "店铺评分", "用户评分", "满30减5"])
+    fun standalonePriceOrRatingFollowingANumericPromotionIsNotPaymentEvidence(label: String) {
+        val amount = if ("评分" in label) "4.9" else "¥19.90"
+        assertNull(diagnose(page(mt, "购买成功", label, amount, "查看团购券")).draft)
+    }
+
+    @Test fun splitPrivateFieldValuesCannotBecomeMerchantOrProduct() {
+        val receipt = diagnose(page(ali, "支付成功", "实付19.90元", "联系人", "示例姓名", "配送地址", "示例小区东门", "完成"))
+        assertEquals("支付宝消费", receipt.extractedMerchant)
+        val explicit = diagnose(page(mt, "购买成功", "商户", "示例茶店", "实付19.90元", "联系人", "示例姓名"))
+        assertEquals("示例茶店", explicit.extractedMerchant)
+    }
+
+    @Test fun separatedCardSuffixHasPriorityOverAFormattedGenericChannel() {
+        val receipt = diagnose(page(ali, "支付成功", "¥19.90", "付款方式", "示例银行", "储蓄卡", "尾号", "3456"))
+        assertEquals("示例银行储蓄卡(3456)", receipt.draft?.paymentChannel)
+    }
+
+    @Test fun titleAndAmountCanBeJoinedWithoutAcceptingMarketingSuffixes() {
+        assertEquals(1990L, diagnose(page(ali, "支付成功：实付金额19.90元")).extractedAmountFen)
+        assertEquals(1990L, diagnose(page(ali, "支付成功：¥19.90")).extractedAmountFen)
+    }
+
+    @Test fun malformedThousandsCannotTurnIntoAnUnrelatedSmallCharge() {
+        assertNull(diagnose(page(ali, "支付成功", "实付¥1,23.00", "完成")).draft)
+    }
+
+    @Test fun diagnosticStringCannotExposeUntrustedReasonOrHeadingEvenAfterCopy() {
+        val diag = diagnose(page(ali, "支付成功", "实付19.90元", "商家:示例茶店"))
+        val altered = diag.copy(reason = "示例茶店", extractedHeading = "订单号987654")
+        assertFalse("示例茶店" in altered.toString())
+        assertFalse("987654" in altered.toString())
+    }
 }

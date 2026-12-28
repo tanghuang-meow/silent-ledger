@@ -6,11 +6,15 @@ import java.util.UUID
 
 internal fun newId() = UUID.randomUUID().toString()
 
+// A merchant receipt can append its note to a wallet entry with an existing note.
+internal const val MAX_MERGED_NOTE = 65_536
+
 internal fun ParsedTransactionDraft.checked(): ParsedTransactionDraft {
     require(fingerprint.isNotBlank() && fingerprint.length <= 512 && merchant.isNotBlank())
     require(originalAmountMinor >= 0 && occurredAtEpochMs in 0..253402300799999L && confidence in 0f..1f)
     if (originalAmountMinor == 0L) require(explicitCnyFen == null || explicitCnyFen == 0L)
     require(merchant.length <= 4096 && note.length <= 16384 && rawSnippet.length <= 1024)
+    require(ignoreReason.orEmpty().length <= 4096)
     require(listOf(paymentChannel, externalTradeNo, relatedExternalTradeNo, merchantOrderNo).all {
         it == null || it.length <= 1024
     })
@@ -32,30 +36,77 @@ internal class Ingestion(
     private val now: Long,
     private val ignore: IgnoreRuleEngine,
 ) {
-    suspend fun ingest(draft: ParsedTransactionDraft): IngestOutcome {
+    private val deferredRefunds = linkedSetOf<String>()
+    private var deferLinks = false
+    private var mayHaveUnlinkedRefunds = true
+
+    // In separate monthly exports a refund may carry the *purchase* ID in its
+    // trade column. It is then a link, not a unique refund ID. Preserve the exact
+    // source fingerprint so replaying that row alone or with its purchase is idempotent.
+    private suspend fun prepare(draft: ParsedTransactionDraft): ParsedTransactionDraft {
         val d = ignore.apply(draft.checked())
+        if ((d.originalType ?: d.type) != EntryType.REFUND ||
+            (d.sourceType != SourceType.ALIPAY_BILL_IMPORT && d.sourceType != SourceType.WECHAT_BILL_IMPORT) ||
+            (d.externalTradeNo != null && d.relatedExternalTradeNo != null)
+        ) return d
+        val reference = d.externalTradeNo ?: d.relatedExternalTradeNo ?: return d
+        val prior = dao.matchingRefund(d.sourceType, d.occurredAtEpochMs, d.currency, d.originalAmountMinor,
+            d.sourceType.tradeKey(reference, EntryType.REFUND), reference)
+        if (prior != null) return d.copy(fingerprint = prior)
+        if (d.externalTradeNo == null) return d
+        val purchase = dao.purchases(d.sourceType.tradeKey(reference), null).singleOrNull()?.entry
+        return if (purchase != null && purchase.currency == d.currency &&
+            purchase.occurredAtEpochMs <= d.occurredAtEpochMs + 120_000L
+        ) d.copy(externalTradeNo = null, relatedExternalTradeNo = d.externalTradeNo) else d
+    }
+
+    suspend fun ingest(draft: ParsedTransactionDraft): IngestOutcome {
+        val d = prepare(draft)
         return existing(d.fingerprint, d.sourceType.tradeKey(d.externalTradeNo, d.originalType ?: d.type))
             ?: record(d, dedup)
     }
 
     /** Reserve only new identities before matching. No second pass over the database is needed. */
     suspend fun ingestAll(drafts: List<ParsedTransactionDraft>): List<IngestOutcome> {
-        val fingerprints = HashSet<String>()
-        val trades = HashSet<String>()
-        val rows = drafts.map { ignore.apply(it.checked()) }
-        val skipped = rows.map { d ->
-            val trade = d.sourceType.tradeKey(d.externalTradeNo, d.originalType ?: d.type)
-            if (d.fingerprint in fingerprints || (trade != null && trade in trades)) {
-                IngestOutcome.Skipped("批次内重复来源或平台交易单号")
-            } else existing(d.fingerprint, trade).also { prior ->
-                if (prior == null) {
-                    fingerprints.add(d.fingerprint)
-                    if (trade != null) trades.add(trade)
-                }
-            }
+        val rows = drafts.map { prepare(it) }
+        val tradeKeys = rows.map { it.sourceType.tradeKey(it.externalTradeNo, it.originalType ?: it.type) }
+        val fingerprints = HashMap<String, IngestOutcome.Skipped>()
+        val trades = HashMap<String, IngestOutcome.Skipped>()
+        fun reserve(fingerprint: String, trade: String?, reason: IngestOutcome.Skipped) {
+            fingerprints[fingerprint] = reason
+            if (trade != null) trades[trade] = reason
         }
-        val engine = DefaultDeduplicationEngine(rows.filterIndexed { i, _ -> skipped[i] == null })
-        return rows.mapIndexed { i, d -> skipped[i] ?: record(d, engine) }
+        // 450 pairs leave room under the 999-variable limit on older Android SQLite.
+        // Read only identities: decoding the queued draft or the entire source here is unnecessary.
+        val known = IngestOutcome.Skipped("已记录的来源或平台交易单号")
+        val pending = IngestOutcome.Skipped("已在待核对列表")
+        val repeated = IngestOutcome.Skipped("批次内重复来源或平台交易单号")
+        for (start in rows.indices step 450) {
+            val end = minOf(rows.size, start + 450)
+            val keys = rows.subList(start, end).map { it.fingerprint }
+            val numbers = tradeKeys.subList(start, end).filterNotNull()
+            dao.knownKeys(keys, numbers).forEach { reserve(it.fingerprint, it.tradeKey, known) }
+            dao.waitingKeys(keys, numbers).forEach { reserve(it.fingerprint, it.tradeKey, pending) }
+        }
+        val skipped = rows.mapIndexed { i, row ->
+            val trade = tradeKeys[i]
+            val prior = fingerprints[row.fingerprint] ?: trade?.let(trades::get)
+            if (prior == null) reserve(row.fingerprint, trade, repeated)
+            prior
+        }
+        val fresh = rows.filterIndexed { i, _ -> skipped[i] == null }
+        if (fresh.isEmpty()) return skipped.requireNoNulls()
+        // A refund may precede two purchases sharing the same merchant order. Only
+        // after all sources are inserted can we decide whether that order is unique.
+        mayHaveUnlinkedRefunds = dao.hasUnresolvedRefunds()
+        deferLinks = true
+        val engine = DefaultDeduplicationEngine(fresh)
+        val results = rows.mapIndexed { i, d -> skipped[i] ?: record(d, engine) }
+        for (id in deferredRefunds) {
+            val refund = dao.entry(id)?.entry ?: continue
+            if (refund.linkedEntryId == null) tryLink(refund)
+        }
+        return results
     }
 
     private suspend fun existing(fingerprint: String, trade: String?): IngestOutcome.Skipped? = when {
@@ -68,6 +119,7 @@ internal class Ingestion(
         val fx = if (d.originalAmountMinor == 0L) {
             FxConversionResult(0, d.currency.defaultRateToCnyMicros, "zero-receipt")
         } else d.resolveFx(rates)
+        require(fx.rateSource.length <= 4096)
         // Zero receipts are separate observations, even if multiple swipes occur within a second.
         // Exact source/trade identity above is still authoritative after a restore or rule change.
         if (d.type == EntryType.IGNORED || d.originalAmountMinor == 0L) {
@@ -119,12 +171,20 @@ internal class Ingestion(
         val merchantApp = d.sourceType.isMerchantCapture()
         val wallet = d.sourceType.isWalletCapture()
         val previousSources = dao.sourcesFor(id).map { it.source }
+        // Another review may have been resolved since this draft was queued. Recheck
+        // inside the write transaction, keeping a conflicting review available for "keep both".
+        if (d.externalTradeNo != null) {
+            require(previousSources.none {
+                it.sourceType.platform() == d.sourceType.platform() &&
+                    !it.externalTradeNo.isNullOrBlank() && it.externalTradeNo != d.externalTradeNo
+            }) { "该账单已有同平台的不同交易单号，请选择两笔都保留" }
+        }
         val fromStore = previousSources.any { it.sourceType.isMerchantCapture() }
         val hasWallet = previousSources.any { it.sourceType.isWalletCapture() }
         val imported = d.sourceType == SourceType.WECHAT_BILL_IMPORT || d.sourceType == SourceType.ALIPAY_BILL_IMPORT
-        val precise = channel.any(Char::isDigit) && !entry.accountName.any(Char::isDigit)
-        val prefer = entry.accountName.isBlank() || (wallet && fromStore) ||
-            (!(merchantApp && hasWallet) && (precise || (imported && !entry.accountName.any(Char::isDigit))))
+        val lacksCard = !entry.accountName.any(Char::isDigit)
+        val prefer = entry.accountName.isBlank() || (lacksCard &&
+            (channel.any(Char::isDigit) || (wallet && fromStore) || imported))
         // A display name that no longer matches any source may have been edited. Replace
         // only an untouched fallback, or a wallet label with the actual shop on handoff.
         val originalNames = previousSources.filter { it.rawMerchant == entry.merchant }
@@ -136,6 +196,7 @@ internal class Ingestion(
         val note = if (merchantApp && hasWallet && d.note.isNotBlank()) {
             listOf(entry.note, d.note).filter { it.isNotBlank() }.distinct().joinToString(" · ")
         } else entry.note.ifBlank { d.note }
+        require(note.length <= MAX_MERGED_NOTE) { "合并后的备注过长" }
         val revised = if (entry.needsCategoryReview && useIncomingName) categories.categorize(d, rules) else null
         val updated = entry.copy(
             accountName = if (channel.isNotBlank() && prefer) channel else entry.accountName,
@@ -145,6 +206,9 @@ internal class Ingestion(
             needsCategoryReview = revised?.needsReview ?: entry.needsCategoryReview,
         )
         dao.updateEntry(EntryRow(updated))
+        if (updated.type == EntryType.EXPENSE && updated.categoryId != entry.categoryId) {
+            dao.categorizeRefunds(listOf(updated.id), updated.categoryId, now)
+        }
         saveSource(updated, d)
     }
 
@@ -180,12 +244,16 @@ internal class Ingestion(
         if (restored.originalAmountMinor > 0) sources.forEach { reconcile(restored, it) }
     }
 
+    private suspend fun requestLink(refund: LedgerEntry) {
+        if (deferLinks) deferredRefunds.add(refund.id) else tryLink(refund)
+    }
+
     private suspend fun reconcile(entry: LedgerEntry, d: EntrySource) {
         when (entry.type) {
-            EntryType.REFUND -> if (entry.linkedEntryId == null) tryLink(entry)
-            EntryType.EXPENSE -> if (d.externalTradeNo != null || d.merchantOrderNo != null) {
+            EntryType.REFUND -> if (entry.linkedEntryId == null) requestLink(entry)
+            EntryType.EXPENSE -> if (mayHaveUnlinkedRefunds && (d.externalTradeNo != null || d.merchantOrderNo != null)) {
                 // Exports are often newest first. Reconsider older unmatched refund rows.
-                dao.unresolved(d.externalTradeNo, d.merchantOrderNo).forEach { tryLink(it.entry) }
+                dao.unresolved(d.externalTradeNo, d.merchantOrderNo).forEach { requestLink(it.entry) }
             }
             else -> Unit
         }

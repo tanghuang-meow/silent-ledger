@@ -1,5 +1,6 @@
 package com.tanghuang.silentledger.core.model
 
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -40,28 +41,31 @@ enum class MatchMode {
     REGEX,
 }
 
+// Released v1 and v2 backups include defaults. Never infer an active record, broader
+// rule or native exchange rate from missing data. Drafts are also stored as sparse
+// Room JSON, so their defaults must remain backward-compatible.
 @Serializable
 data class LedgerEntry(
     val id: String,
     val type: EntryType,
     val originalAmountMinor: Long,
-    val currency: CurrencyCode = CurrencyCode.CNY,
+    @Required val currency: CurrencyCode = CurrencyCode.CNY,
     val amountCnyFen: Long,
-    val fxRateToCnyMicros: Long = 1_000_000L,
-    val fxRateSource: String = "native-cny",
+    @Required val fxRateToCnyMicros: Long = 1_000_000L,
+    @Required val fxRateSource: String = "native-cny",
     val merchant: String,
     val categoryId: String,
     val accountName: String,
     val note: String = "",
     val occurredAtEpochMs: Long,
-    val linkedEntryId: String? = null,
+    @Required val linkedEntryId: String? = null,
     val needsCategoryReview: Boolean = false,
     val isRecurring: Boolean = false,
     val reimbursableCnyFen: Long = 0L,
     val tags: List<String> = emptyList(),
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
-    val deletedAtEpochMs: Long? = null,
+    @Required val deletedAtEpochMs: Long? = null,
     val originalType: EntryType? = null,
     val ignoreReason: String? = null,
 )
@@ -71,18 +75,18 @@ data class EntrySource(
     val id: String,
     val entryId: String,
     val sourceType: SourceType,
-    val externalTradeNo: String? = null,
+    @Required val externalTradeNo: String? = null,
     val paymentChannel: String? = null,
     val rawMerchant: String,
     val rawTimestampEpochMs: Long,
     val fingerprint: String,
     val rawSnippet: String = "",
     val confidence: Float = 1.0f,
-    val merchantOrderNo: String? = null,
-    val relatedExternalTradeNo: String? = null,
+    @Required val merchantOrderNo: String? = null,
+    @Required val relatedExternalTradeNo: String? = null,
     val createdAtEpochMs: Long = rawTimestampEpochMs,
     val updatedAtEpochMs: Long = createdAtEpochMs,
-    val deletedAtEpochMs: Long? = null,
+    @Required val deletedAtEpochMs: Long? = null,
 )
 
 @Serializable
@@ -111,12 +115,12 @@ data class ParsedTransactionDraft(
 data class IgnoreRule(
     val id: String,
     val merchantKeyword: String,
-    val paymentChannelContains: String? = null,
-    val onlyZeroAmount: Boolean = true,
-    val enabled: Boolean = true,
+    @Required val paymentChannelContains: String? = null,
+    @Required val onlyZeroAmount: Boolean = true,
+    @Required val enabled: Boolean = true,
     val createdAtEpochMs: Long = 0,
     val updatedAtEpochMs: Long = createdAtEpochMs,
-    val deletedAtEpochMs: Long? = null,
+    @Required val deletedAtEpochMs: Long? = null,
 ) {
     companion object {
         const val ZERO_ID = "builtin-zero"
@@ -132,11 +136,11 @@ data class DuplicateCandidate(
     val score: Int,
     val reasons: List<String>,
     val pairFingerprint: String,
-    val status: ReviewStatus = ReviewStatus.PENDING,
+    @Required val status: ReviewStatus = ReviewStatus.PENDING,
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long = createdAtEpochMs,
-    val deletedAtEpochMs: Long? = null,
-    val pendingFx: FxConversionResult? = null,
+    @Required val deletedAtEpochMs: Long? = null,
+    @Required val pendingFx: FxConversionResult? = null,
 )
 
 @Serializable
@@ -144,20 +148,20 @@ data class CategoryRule(
     val id: String,
     val name: String,
     val merchantPattern: String,
-    val matchMode: MatchMode = MatchMode.CONTAINS,
-    val sourceFilter: SourceType? = null,
-    val paymentChannelContains: String? = null,
-    val timeWindowStartMinute: Int? = null, // 0..1439
-    val timeWindowEndMinute: Int? = null,   // 0..1439
-    val minAmountCnyFen: Long? = null,
-    val maxAmountCnyFen: Long? = null,
+    @Required val matchMode: MatchMode = MatchMode.CONTAINS,
+    @Required val sourceFilter: SourceType? = null,
+    @Required val paymentChannelContains: String? = null,
+    @Required val timeWindowStartMinute: Int? = null, // 0..1439
+    @Required val timeWindowEndMinute: Int? = null,   // 0..1439
+    @Required val minAmountCnyFen: Long? = null,
+    @Required val maxAmountCnyFen: Long? = null,
     val targetCategoryId: String,
     val targetNote: String? = null,
-    val priority: Int = 100,
-    val enabled: Boolean = true,
+    @Required val priority: Int = 100,
+    @Required val enabled: Boolean = true,
     val createdAtEpochMs: Long = 0,
     val updatedAtEpochMs: Long = createdAtEpochMs,
-    val deletedAtEpochMs: Long? = null,
+    @Required val deletedAtEpochMs: Long? = null,
 )
 
 @Serializable
@@ -167,11 +171,11 @@ data class FixedExpenseItem(
     val amountCnyFen: Long,
     val dueDayOfMonth: Int,
     val categoryId: String,
-    val matchMerchantKeyword: String? = null,
-    val enabled: Boolean = true,
+    @Required val matchMerchantKeyword: String? = null,
+    @Required val enabled: Boolean = true,
     val createdAtEpochMs: Long = 0,
     val updatedAtEpochMs: Long = createdAtEpochMs,
-    val deletedAtEpochMs: Long? = null,
+    @Required val deletedAtEpochMs: Long? = null,
 )
 
 @Serializable

@@ -9,6 +9,8 @@ import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.Reader
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.zip.ZipInputStream
 import javax.xml.parsers.SAXParserFactory
 
@@ -48,6 +50,38 @@ private class XlsxArchive(private val bytes: ByteArray) {
         if (bytes.size > 8 * 1024 * 1024) throw InvalidBillCsv("账单超过 8 MiB，请分段导出。")
     }
 
+    // ZipInputStream stops at the end of local entries. A download cut just after
+    // sheet1.xml could otherwise look valid, even when later workbook metadata is lost.
+    private val expectedEntries = directoryEntryCount()
+
+    private fun directoryEntryCount(): Int {
+        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        fun u16(index: Int) = buffer.getShort(index).toInt() and 0xffff
+        fun invalid(): Nothing = throw InvalidBillCsv("工作簿目录缺失或不完整，请重新导出。")
+        val end = (bytes.size - 22 downTo maxOf(0, bytes.size - 22 - 65535)).firstOrNull {
+            buffer.getInt(it) == 0x06054b50 && it + 22 + u16(it + 20) == bytes.size
+        } ?: invalid()
+        if (buffer.getInt(end + 4) != 0 || u16(end + 8) != u16(end + 10)) invalid()
+        var count = u16(end + 10).toLong()
+        var length = buffer.getInt(end + 12).toLong()
+        var offset = buffer.getInt(end + 16).toLong()
+        var limit = end
+        // Some writers use ZIP64 even for a small workbook.
+        if (end >= 20 && buffer.getInt(end - 20) == 0x07064b50) {
+            val extended = buffer.getLong(end - 12)
+            if (extended !in 0L..(end - 76L)) invalid()
+            limit = extended.toInt()
+            if (buffer.getInt(limit) != 0x06064b50) invalid()
+            count = buffer.getLong(limit + 32)
+            length = buffer.getLong(limit + 40)
+            offset = buffer.getLong(limit + 48)
+        }
+        if (count !in 1L..256L || offset !in 0L..limit.toLong() || length != limit - offset ||
+            length < count * 46 || buffer.getInt(offset.toInt()) != 0x02014b50
+        ) invalid()
+        return count.toInt()
+    }
+
     fun scan(handlerFor: (String) -> XlsxHandler?) {
         val names = HashSet<String>()
         val buffer = ByteArray(8192)
@@ -64,6 +98,7 @@ private class XlsxArchive(private val bytes: ByteArray) {
                 while (limited.read(buffer, 0, buffer.size) >= 0) Unit
             }
         }
+        if (names.size != expectedEntries) throw InvalidBillCsv("工作簿文件数量与目录不一致。")
         if ("xl/worksheets/sheet1.xml" !in names) throw InvalidBillCsv("未找到 XLSX 的第一张工作表。")
     }
 }

@@ -75,7 +75,8 @@ private val history = Regex(
         "交易单号|交易订单号|商户单号|商户订单号|商家订单号|对此(?:订单|交易|账单)有疑问|电子凭证",
 )
 private val unsafeState = Regex(
-    "(?:支付|付款|交易|退款|转账|收款|购买|出券)(?:已取消|失败|处理中|被拒|关闭)|未支付|未完成|待付款|等待付款|" +
+    "(?:支付|付款|扣款|交易|退款|转账|收款|购买|出券)(?:已?取消|失败|处理中|被拒|已?关闭|已?撤销|[未不]成功)|" +
+        "未支付|未完成|未实际扣款|待(?:买家|用户|对方)?(?:付款|支付)|已(?:全额|部分)?退款|" +
         "支付中(?!国)|付款中(?!国)|退款中(?!国)|转账中(?!国)|等待收款|余额不足|支付密码|验证码|" +
         "待支付|去支付|去付款|立即支付|支付超时|取消订单|货到付款|等待支付|未付款|下单失败|已取消|未扣款",
 )
@@ -86,7 +87,9 @@ private val outcomes = mapOf(
     EntryType.INCOME to Regex("^(?:收款成功|收钱成功|收款已?到账|已收款)"),
     EntryType.TRANSFER to Regex("^(?:转账|提现|转入|转出|还款|充值)成功"),
 )
-private val headingSuffix = Regex("""^(?:$|标题$|[:¥+\-\d]|人民币|CNY|实付|实际支付)""")
+private val headingSuffix = Regex(
+    """(?:标题|:?(?:(?:实际支付|实付|付款|支付)(?:金额)?:?)?[+−-]?(?:¥|人民币|CNY)?[+−-]?\d[\d,.]{0,30}元?(?:[(]?(?:已优惠|已立减|原价|已省|含优惠|优惠金额|已减免).*)?)?""",
+)
 private val spaces = Regex("""[\s\p{Z}]+""")
 private val invisible = Regex("""\p{Cf}""")
 // A content description may announce several fields together. Keep thousands separators.
@@ -156,7 +159,7 @@ private fun List<Line>.headings(source: SourceType): List<Heading> {
     return mapIndexedNotNull { index, line ->
         patterns.firstNotNullOfOrNull { (type, pattern) ->
             val title = pattern.find(line.key)?.value ?: return@firstNotNullOfOrNull null
-            if (headingSuffix.containsMatchIn(line.key.removePrefix(title))) Heading(index, title, type) else null
+            if (headingSuffix.matches(line.key.removePrefix(title))) Heading(index, title, type) else null
         }
     }
 }
@@ -234,7 +237,7 @@ internal fun ScreenSnapshot.diagnoseReceipt(): ParseDiagnostic {
 
 private val actualLabel = Regex("(?:本次|订单|本单|合计)?(?:实际支付|实际付款|实际扣款|实付款?|实扣|实收|实际到账)(?:金额)?")
 private val amountLabel = Regex("^(?:支付金额|付款金额|交易金额|退款金额|转账金额|收款金额|到账金额|扣款金额|本次支付|本次付款|已支付|金额)")
-private val promo = Regex("优惠|立减|已减|原价|原金额|订单金额|应付|券|红包|抵扣|满减|满\\d|省钱|已省|节省|可省|立省|返现|积分|广告|开通|领取|最高|折扣|手续费|余额|补贴|秒杀|到手价|推荐价|会员价|特价|拼团价|市场价")
+private val promo = Regex("评分|已售|优惠|立减|已减|原价|原金额|订单金额|应付|券|红包|抵扣|满减|满\\d|省钱|已省|节省|可省|立省|返现|积分|广告|开通|领取|最高|折扣|手续费|余额|补贴|秒杀|到手价|推荐价|会员价|特价|拼团价|市场价")
 private val standalone = Regex("""[+−-]?(?:¥|人民币|CNY)?[+−-]?(\d[\d,.]{0,30})(?:元)?""")
 private val currencyOnly = Regex("""[+−-]?(?:¥|人民币|CNY)""")
 private val fractionalPart = Regex("""\.\d{1,2}元?""")
@@ -272,8 +275,8 @@ private fun List<Line>.paidAmount(heading: Heading, shopping: Boolean): PaidAmou
             if (shopping && kotlin.math.abs(index - heading.index) > 3 &&
                 '¥' !in value && !value.endsWith("元") && !value.startsWith("人民币") && !value.startsWith("CNY")
             ) continue
-            if (index != heading.index && previous != heading.title && previous != "出券成功" && promo.containsMatchIn(previous) &&
-                previous.none(Char::isDigit)
+            if (index != heading.index && previous != heading.title && previous != "出券成功" &&
+                promo.containsMatchIn(previous)
             ) continue
             if (currencyOnly.matches(previous) || fractionalPart.matches(value)) continue
         }
@@ -342,7 +345,10 @@ private fun List<Line>.paymentMethod(merchantPage: Boolean = false): String? {
             value += next
             cursor++
         }
-        val tail = getOrNull(cursor + 1)?.key.orEmpty()
+        val nextPart = getOrNull(cursor + 1)?.key.orEmpty()
+        val tail = if (nextPart == "尾号" || nextPart == "尾数") {
+            nextPart + getOrNull(cursor + 2)?.key.orEmpty()
+        } else nextPart
         if (cardTail.matches(tail)) value += tail
         val bank = card.matchEntire(value)
         val method = when {
@@ -367,6 +373,9 @@ private val noise = Regex(
 private val trimParty = Regex("""^[\s:•·*|>—-]+|[\s:>]+$""")
 private val shopLabel = Regex("""^(?:店铺|门店|店家|餐厅|商店)(?:名称|名)?\s*:?\s*""")
 private val productLabel = Regex("""^(?:商品(?:名称|名|信息|描述)?|套餐(?:名称|名)?|团购项目|订单商品|购买商品)\s*:?\s*""")
+private val personalField = Regex(
+    "(?:联系人|收件人|收货人|姓名|手机号|电话|配送地址|收货地址|地址|账号|身份证|邮箱|用户昵称|订单号|券码|券号|取餐号|备注)",
+)
 private val receiptNoise = Regex(
     "再来一单|配送|收货|地址|电话|手机号|发票|客服|已支付|支付渠道|支付工具|支付中|收银台|安全保护|" +
         "券码|券号|核销|随时退|过期退|未消费退|免预约|无需预约|有效期|有效至|截止|可用|可退|适用|可使用|" +
@@ -411,7 +420,8 @@ private fun List<Line>.parties(heading: Heading, amountIndex: Int): Parties {
             else if (product == null) product = name
             continue
         }
-        if (line.clickable || index == amountIndex) continue
+        // A private label and its value frequently occupy different nodes.
+        if (line.clickable || index == amountIndex || personalField.matches(getOrNull(index - 1)?.key.orEmpty())) continue
         val distance = minOf(kotlin.math.abs(index - heading.index), kotlin.math.abs(index - amountIndex))
         if (distance > 8) continue
         val name = line.text.cleanParty() ?: continue

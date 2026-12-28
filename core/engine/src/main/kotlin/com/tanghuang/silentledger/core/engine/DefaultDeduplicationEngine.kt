@@ -40,34 +40,38 @@ private fun merchantKey(raw: String): String = if (raw in fallbackNames) "" else
     .takeUnless { it in setOf("未知", "未知商户", "收款方", "商户", "个人", "扫码付款", "其他", "unknown") }
     .orEmpty()
 
+private val shopSuffixes = setOf("有限公司", "有限责任公司", "官方旗舰店", "旗舰店", "自营店", "小程序")
+
 private fun highMatch(a: String, b: String): Boolean {
     if (a.length < 2 || b.length < 2) return false
     if (a == b) return true
     val (short, long) = if (a.length < b.length) a to b else b to a
     // Do not fuse two distinct branches whose names merely share a chain prefix.
-    return short.length >= 4 && long.startsWith(short) && long.removePrefix(short) in
-        setOf("有限公司", "有限责任公司", "官方旗舰店", "旗舰店", "自营店", "小程序")
+    return short.length >= 4 && long.startsWith(short) && long.removePrefix(short) in shopSuffixes
 }
 
 /** [batch] contains the new, distinct observations in this transaction, in either export order. */
 class DefaultDeduplicationEngine(batch: List<ParsedTransactionDraft> = emptyList()) : DeduplicationEngine {
     private data class BillTimes(val all: List<Long>, val byCard: Map<String?, List<Long>>)
 
-    // Index the whole file before its first row can claim a placeholder. Sort once per
-    // platform and amount. Looking up a capture window then takes logarithmic time.
+    private data class BillIndex(val all: BillTimes, val byMerchant: Map<String, BillTimes>)
+
+    // Prevent the first row of an export claiming a capture which also matches a later order.
+    // Count only rows with compatible card evidence, and, for a named capture, matching shops.
+    private fun times(rows: List<ParsedTransactionDraft>) = BillTimes(
+        rows.map { it.occurredAtEpochMs },
+        rows.groupBy({ cardSuffix(it.paymentChannel) }, { it.occurredAtEpochMs }),
+    )
     private val billTimes = batch.asSequence().filter {
         it.sourceType in importSources && it.type == EntryType.EXPENSE && it.currency == CurrencyCode.CNY &&
             it.originalAmountMinor > 0 && merchantKey(it.merchant).isNotBlank()
     }.groupBy { it.sourceType to it.originalAmountMinor }.filterValues { it.size > 1 }.mapValues { (_, rows) ->
         val sorted = rows.sortedBy { it.occurredAtEpochMs }
-        BillTimes(
-            sorted.map { it.occurredAtEpochMs },
-            sorted.groupBy({ cardSuffix(it.paymentChannel) }, { it.occurredAtEpochMs }),
-        )
+        BillIndex(times(sorted), sorted.groupBy { merchantKey(it.merchant) }.mapValues { times(it.value) })
     }
 
-    private fun competingBills(incoming: ParsedTransactionDraft, capture: EntrySource): Boolean {
-        val times = billTimes[incoming.sourceType to incoming.originalAmountMinor] ?: return false
+    private fun competingBills(incoming: ParsedTransactionDraft, capture: EntrySource, name: String?): Boolean {
+        val index = billTimes[incoming.sourceType to incoming.originalAmountMinor] ?: return false
         val t = capture.rawTimestampEpochMs
         fun count(values: List<Long>): Int {
             // Use insertion points so equal timestamps on both endpoints are counted.
@@ -75,8 +79,19 @@ class DefaultDeduplicationEngine(batch: List<ParsedTransactionDraft> = emptyList
             val end = values.binarySearch { if (it <= t + BILL_WINDOW_MS) -1 else 1 }.inv()
             return end - start
         }
-        val card = cardSuffix(capture.paymentChannel) ?: return count(times.all) > 1
-        return count(times.byCard[card].orEmpty()) + count(times.byCard[null].orEmpty()) > 1
+        val card = cardSuffix(capture.paymentChannel)
+        fun compatible(times: BillTimes): Int = if (card == null) count(times.all)
+            else count(times.byCard[card].orEmpty()) + count(times.byCard[null].orEmpty())
+        if (compatible(index.all) <= 1) return false
+        if (name == null) return true
+        val aliases = buildSet {
+            add(name)
+            if (name.length >= 4) for (suffix in shopSuffixes) {
+                add(name + suffix)
+                if (name.endsWith(suffix) && name.length - suffix.length >= 4) add(name.removeSuffix(suffix))
+            }
+        }
+        return aliases.sumOf { index.byMerchant[it]?.let(::compatible) ?: 0 } > 1
     }
 
     private data class Match(
@@ -137,7 +152,10 @@ class DefaultDeduplicationEngine(batch: List<ParsedTransactionDraft> = emptyList
             if (delta > 600_000) return@mapNotNull null
             val high = highMatch(merchantKey(e.merchant), merchant) ||
                 own.any { highMatch(merchantKey(it.rawMerchant), merchant) }
-            val conflict = own.any { other ->
+            // The shopping receipt may hold the only bank tail even after a wallet
+            // observation was attached. It remains evidence when the statement arrives.
+            val evidence = if (handoff != null || complementary) sources else own
+            val conflict = evidence.any { other ->
                 val left = cardSuffix(other.paymentChannel)
                 val right = cardSuffix(incoming.paymentChannel)
                 left != null && right != null && left != right
@@ -154,22 +172,30 @@ class DefaultDeduplicationEngine(batch: List<ParsedTransactionDraft> = emptyList
                 } else {
                     counterpart.rawMerchant == counterpart.sourceType.fallbackMerchant() && merchant.isNotBlank()
                 }
-            val competing = fallback && !high && counterpart != null && competingBills(incoming, counterpart)
-            Match(e.id, keys.min(), delta, high, complementary, billCandidate, fallback, conflict, competing, handoff)
+            val competing = billCandidate && (fallback || high) && counterpart != null && competingBills(
+                incoming, counterpart, if (high) {
+                    merchantKey(counterpart.rawMerchant).takeIf { highMatch(it, merchant) } ?: merchantKey(e.merchant)
+                } else null,
+            )
+            Match(e.id, keys.min(), delta, high, complementary, billCandidate, fallback, conflict, competing,
+                handoff?.takeUnless { conflict })
         }
         if (matches.isEmpty()) return DedupDecision.InsertAsNew
         // A wallet round trip can have unrelated merchant strings ("聚合收款" vs. product name).
         // For rapid same-price payments, use the nearest still-unpaired capture, once per side.
         val handoff = matches.filter { it.handoffMs != null }
             .minWithOrNull(compareBy<Match> { it.delta }.thenByDescending { it.high }.thenBy { it.id })
-        if (handoff != null) return DedupDecision.AutoAttachSource(
+        val tied = handoff != null && matches.count {
+            it.handoffMs == handoff.handoffMs && it.high == handoff.high
+        } > 1
+        if (handoff != null && !tied) return DedupDecision.AutoAttachSource(
             handoff.id, "钱包与商户 App 支付回跳，金额相同，时间相差 " + (handoff.delta / 1000) + " 秒",
         )
-        val best = matches.minWith(compareByDescending<Match> { it.attach }
+        val best = handoff ?: matches.minWith(compareByDescending<Match> { it.attach }
             .thenByDescending { it.high }.thenByDescending { it.complementary }.thenBy { it.delta }.thenBy { it.id })
         // A fallback has no name to rule out another same-wallet transaction in the window.
-        val ambiguous = if (best.fallback && !best.high) {
-            best.competingBills || matches.count { it.billCandidate } > 1
+        val ambiguous = tied || best.competingBills || if (best.fallback && !best.high) {
+            matches.count { it.billCandidate } > 1
         } else matches.count { it.attach } > 1
         if (best.attach && !ambiguous) {
             return DedupDecision.AutoAttachSource(best.id, if (best.high) {

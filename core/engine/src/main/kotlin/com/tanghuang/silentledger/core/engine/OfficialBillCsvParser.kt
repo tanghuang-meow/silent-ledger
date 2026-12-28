@@ -6,6 +6,7 @@ import com.tanghuang.silentledger.core.model.Money
 import com.tanghuang.silentledger.core.model.ParsedTransactionDraft
 import com.tanghuang.silentledger.core.model.SourceType
 import java.time.LocalDateTime
+import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
@@ -98,10 +99,25 @@ private val originalTradeLabel = Regex(
     """(?:原交易订单号|原交易单号|原交易号|原订单号|关联交易单号|关联订单号)\s*[:：]\s*([a-zA-Z0-9_-]+)""",
 )
 
+internal fun normalizedBillHeading(name: String): String =
+    name.replace('（', '(').replace('）', ')').replace('／', '/').replace(whitespace, "")
+
+internal val billTimeHeadings = setOf("交易时间", "交易创建时间", "创建时间", "支付时间", "付款时间")
+private val billAmounts = setOf("金额(元)", "金额", "交易金额(元)", "交易金额")
+
+internal fun isStatementHeading(fields: List<String>): Boolean {
+    val names = fields.map(::normalizedBillHeading)
+    return "交易对方" in names && names.any { it in billAmounts } && names.any { it in billTimeHeadings }
+}
+
 private class BillHeader(fields: List<String>) {
-    private val names = fields.map { name ->
-        name.replace('（', '(').replace('）', ')').replace('／', '/').replace(whitespace, "")
-    }.dropLastWhile { it.isEmpty() }
+    private val names = fields.map(::normalizedBillHeading).dropLastWhile { it.isEmpty() }
+
+    private fun uniqueColumn(vararg aliases: String): Int {
+        val matches = names.indices.filter { names[it] in aliases }
+        if (matches.size > 1) throw InvalidBillCsv("账单表头含多个同义字段，无法确定交易列。")
+        return matches.singleOrNull() ?: -1
+    }
 
     private fun column(vararg aliases: String): Int =
         aliases.firstNotNullOfOrNull { alias -> names.indexOf(alias).takeIf { it >= 0 } } ?: -1
@@ -113,19 +129,19 @@ private class BillHeader(fields: List<String>) {
         else -> throw InvalidBillCsv("无法识别账单平台，请使用官方账单。")
     }
     private val time = column("交易时间", "交易创建时间", "创建时间")
-    private val paid = column("付款时间", "支付时间")
+    private val paid = uniqueColumn("付款时间", "支付时间")
     private val kind = column("交易分类", "交易类型", "类型")
     private val peer = column("交易对方")
     private val item = column("商品说明", "商品名称", "商品")
-    private val flow = column("收/支", "收支", "收支类型")
-    private val amount = column("金额(元)", "金额", "交易金额(元)", "交易金额")
-    private val method = column("收/付款方式", "支付方式", "付款方式", "收付款方式")
-    private val status = column("当前状态", "交易状态")
-    private val trade = column("交易单号", "交易订单号", "交易号", "支付宝交易号", "微信支付单号")
-    private val order = column("商户单号", "商家订单号", "商户订单号")
+    private val flow = uniqueColumn("收/支", "收支", "收支类型")
+    private val amount = uniqueColumn(*billAmounts.toTypedArray())
+    private val method = uniqueColumn("收/付款方式", "支付方式", "付款方式", "收付款方式")
+    private val status = uniqueColumn("当前状态", "交易状态")
+    private val trade = uniqueColumn("交易单号", "交易订单号", "交易号", "支付宝交易号", "微信支付单号")
+    private val order = uniqueColumn("商户单号", "商家订单号", "商户订单号")
     private val remark = column("备注")
-    private val original = column("原交易订单号", "原交易单号", "原交易号", "原订单号", "关联交易单号", "关联订单号")
-    private val refund = column("退款交易号", "退款单号", "退款订单号")
+    private val original = uniqueColumn("原交易订单号", "原交易单号", "原交易号", "原订单号", "关联交易单号", "关联订单号")
+    private val refund = uniqueColumn("退款交易号", "退款单号", "退款订单号")
     private val refunded = column("成功退款(元)", "成功退款", "退款金额(元)", "退款金额")
 
     init {
@@ -205,10 +221,16 @@ private val billTime = DateTimeFormatter.ofPattern("uuuu-M-d H:mm[:ss]", Locale.
 private val chinaOffset = ZoneOffset.ofHours(8)
 
 private fun parseTime(raw: String): Long = try {
-    val normalized = raw.replace('/', '-').replace('T', ' ').replace(whitespace, " ")
-    val millis = LocalDateTime.parse(normalized, billTime).toInstant(chinaOffset).toEpochMilli()
-    if (millis !in 0..253402300799999L) throw InvalidRow("时间无效")
-    millis
+    val normalized = raw.replace('/', '-').replace(whitespace, " ")
+    val instant = if ('T' in normalized) {
+        val parsed = DateTimeFormatter.ISO_DATE_TIME.parse(normalized)
+        if (parsed.isSupported(java.time.temporal.ChronoField.OFFSET_SECONDS)) OffsetDateTime.from(parsed).toInstant()
+        else LocalDateTime.from(parsed).toInstant(chinaOffset)
+    } else LocalDateTime.parse(normalized, billTime).toInstant(chinaOffset)
+    // LocalDateTime allows signed nine-digit years. Bound seconds before
+    // converting to Long milliseconds so an invalid row cannot abort a whole CSV.
+    if (instant.epochSecond !in 0..253402300799L) throw InvalidRow("时间无效")
+    instant.toEpochMilli()
 } catch (_: DateTimeParseException) {
     throw InvalidRow("时间无效")
 }
@@ -226,9 +248,15 @@ private fun parseCny(raw: String): Long {
 
 private val unpaid = Regex(
     "关闭|等待[^已]{0,32}付款|待(?:买家|用户|对方)?(?:支付|付款)|未(?:付款|支付|扣款|成功|完成)|货到付款|" +
-        "失败|拒绝|取消|已撤销|处理中|支付中|付款中|退款中|进行中|待收款|待入账",
+        "不成功|未(?:交易|支付|付款|扣款)(?:成功|完成)|预授权|冻结|拒付|" +
+        "失败|拒绝|取消|已撤销|已冲正|已作废|已冲销|处理中|支付中|付款中|退款中|进行中|待收款|待入账",
 )
-private val settled = Regex("成功|完成|已(?:支付|付款|收钱|收款|存入|到账|入账|转入|转出|转账|提现|还款|领取|发货|接收|发放|汇入)")
+private val settled = Regex(
+    "^(?:成功|完成)$|(?:交易|支付|付款|消费|扣款|收钱|收款|入账|转账|转入|转出|充值|存入|提现|还款|到账|发放|领取|退还|退款|汇款)(?:成功|完成)|" +
+        "已(?:支付|付款|扣款|收钱|收款|存入|到账|入账|转入|转出|转账|提现|还款|领取|接收|发放|汇入)",
+)
+private val refundAttempt = Regex("退款(?:中|失败|已取消|已关闭|处理中)")
+private val shipped = Regex("^(?:卖家|商家)?已发货(?:[，,]?(?:等待|待)(?:买家)?(?:确认)?收货)?$")
 private val awaitingFulfilment = Regex("(?:等待|待)(?:(?:卖家|商家|对方)?发货|(?:买家)?(?:确认)?收货)")
 private val refundedState = Regex("已(?:全额|部分)?退款|退款成功|退款完成|已退还|已退回|已原路退回")
 private val accountMoves = Regex("信用卡还款|花呗还款|零钱提现|零钱充值|零钱通转[入出]|余额宝转[入出]|余额提现|余额充值")
@@ -236,11 +264,17 @@ private val neutral = setOf("/", "不计收支", "不计入收支", "中性", "�
 private fun isRefundState(state: String) = refundedState.containsMatchIn(state)
 
 private fun classify(source: SourceType, flow: String, kind: String, state: String, item: String): EntryType? {
-    if (unpaid.containsMatchIn(state)) return null
+    // An unsuccessful refund does not undo an explicitly posted purchase.
+    val paymentState = if (flow == "支出") refundAttempt.replace(state, "") else state
+    if (unpaid.containsMatchIn(paymentState) || paymentState.isBlank() && state.isNotBlank()) return null
     // An Alipay buyer has paid into escrow before confirming delivery. The same fulfilment
     // status on a seller's statement does not establish receipt of funds.
-    val paidOrder = source == SourceType.ALIPAY_BILL_IMPORT && flow == "支出" && awaitingFulfilment.matches(state)
-    if (!paidOrder && !settled.containsMatchIn(state) && !isRefundState(state)) throw InvalidRow("未确认交易状态")
+    val paidOrder = source == SourceType.ALIPAY_BILL_IMPORT && flow == "支出" &&
+        (awaitingFulfilment.matches(paymentState) || shipped.matches(paymentState))
+    if (!paidOrder && !settled.containsMatchIn(paymentState) && !isRefundState(paymentState)) {
+        throw InvalidRow("未确认交易状态")
+    }
+    if (flow == "退款") return EntryType.REFUND
     // A debit marked '已全额退款' is still the original purchase. A separate credit can be
     // neutral in Alipay or an income in WeChat and must not inflate ordinary income.
     if ((flow == "收入" || flow in neutral) &&

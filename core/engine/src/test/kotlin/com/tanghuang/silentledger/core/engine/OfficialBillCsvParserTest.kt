@@ -465,4 +465,58 @@ class OfficialBillCsvParserTest {
         val file = "$wechat\n$purchase\n" + "a\n".repeat(50_000)
         assertRejected(file.toByteArray())
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["支付不成功", "交易尚未完成", "未交易成功", "预授权成功", "冻结成功", "订单创建成功",
+        "下单成功", "取消支付成功", "授权完成", "支付已拒付", "已发货，待用户支付", "未发货，未付款"])
+    fun unrelatedOrNegatedSuccessDoesNotConsumeTheOrderIdentity(status: String) {
+        val invalid = aliPurchase.replace("交易成功", status)
+        val result = parse("$alipay\n$invalid\n$aliPurchase")
+        assertEquals(1, result.skippedRows)
+        assertEquals(1234L, result.drafts.single().originalAmountMinor)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["交易成功（退款中）", "已付款，退款失败", "支付成功-退款已取消"])
+    fun failedRefundDoesNotUndoAnExplicitlySettledDebit(status: String) {
+        val result = parse("$alipay\n" + aliPurchase.replace("交易成功", status))
+        assertEquals(EntryType.EXPENSE, result.drafts.single().type)
+        assertTrue(parse("$alipay\n" + aliRefund.replace("退款成功", status)).drafts.isEmpty())
+    }
+
+    @Test fun preambleMentionsColumnsBeforeAWhitespacePaddedHeader() {
+        val header = wechat.replace("交易对方", "交易 对方").replace("收/支", "收 ／ 支")
+        val csv = "说明：请核对交易对方,金额及交易单号\n$header\n$purchase"
+        assertEquals("0001", parse(csv).drafts.single().externalTradeNo)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["金额", "交易金额（元）", "收支类型", "交易状态", "微信支付单号"])
+    fun conflictingHeaderAliasesCannotSilentlyPickOneColumn(alias: String) {
+        assertRejected("$wechat,$alias\n$purchase,999".toByteArray())
+    }
+
+    @Test fun explicitRefundDirectionAndBankPostedStatusAreSupported() {
+        val r = aliRefund.replace("不计收支", "退款")
+        assertEquals(EntryType.REFUND, parse("$alipay\n$r").drafts.single().type)
+        assertEquals(EntryType.EXPENSE, parse("$alipay\n" + aliPurchase.replace("交易成功", "已扣款")).drafts.single().type)
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["+999999999-12-31 23:59:59", "+999999999-12-31T23:59:59Z", "2026-02-30T12:00:00Z"])
+    fun dateOutsideEpochDoesNotAbortOtherRecords(stamp: String) {
+        val broken = purchase.replace(time, stamp)
+        val parsed = parse("$wechat\n$broken\n$purchase")
+        assertEquals(1, parsed.skippedRows)
+        assertEquals(epoch, parsed.drafts.single().occurredAtEpochMs)
+        assertTrue(parsed.warnings.single().contains("第 2 行"))
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["支付成功后扣款已撤销", "未付款成功", "未扣款成功", "交易成功后已冲正",
+        "交易成功后已作废", "交易成功后已冲销", "支付成功（已取消）"])
+    fun reversedDebitsDoNotClaimTheTradeId(status: String) {
+        val parsed = parse("$alipay\n" + aliPurchase.replace("交易成功", status))
+        assertTrue(parsed.drafts.isEmpty())
+    }
 }

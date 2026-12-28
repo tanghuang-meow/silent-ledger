@@ -10,7 +10,7 @@ import java.util.Locale
 private const val CELL_LIMIT = 8192
 private const val MAX_COLUMNS = 64
 private val timePattern = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss", Locale.ROOT)
-private val dateColumns = setOf("交易时间", "交易创建时间", "创建时间", "支付时间", "付款时间")
+private val identifierHeading = Regex("(?:.*(?:单号|订单号|交易号)|微信支付单号)")
 private val cellReference = Regex("""([A-Z]{1,2})([0-9]{1,7})""")
 private val customDate = Regex("""(?i)y+|d+|h+:m+|m+:s+""")
 private val formatLiteral = Regex(""""[^"]*"|\\.|\[[^]]*]""")
@@ -117,6 +117,7 @@ internal class XlsxSheet(private val meta: XlsxMetadata) : XlsxHandler() {
     private var statements: StatementRows? = null
     private var width = 0
     private var timeColumns = emptySet<Int>()
+    private var idColumns = emptySet<Int>()
     private var row = 0
     private var rowCount = 0
     private var inRow = false
@@ -188,7 +189,10 @@ internal class XlsxSheet(private val meta: XlsxMetadata) : XlsxHandler() {
                 val decoded = when (type) {
                     "inlineStr", "str", "d" -> raw
                     "s" -> meta.sharedString(raw)
-                    "n" -> meta.numeric(raw, style, cells.size in timeColumns)
+                    "n" -> if (cells.size in idColumns && raw.contains('e', ignoreCase = true)) {
+                        // A rounded scientific-notation order ID cannot safely serve as an identity.
+                        null
+                    } else meta.numeric(raw, style, cells.size in timeColumns)
                     else -> null
                 }
                 if (decoded == null) badRow = true
@@ -199,10 +203,12 @@ internal class XlsxSheet(private val meta: XlsxMetadata) : XlsxHandler() {
                 inRow = false
                 val target = statements
                 if (target == null) {
-                    if (cells.none { "交易对方" in it } || cells.none { "金额" in it }) return
+                    if (!isStatementHeading(cells)) return
                     if (badRow) throw InvalidBillCsv("第 $row 行表头含无效单元格。")
                     width = cells.indexOfLast(String::isNotEmpty) + 1
-                    timeColumns = cells.indices.filter { cells[it] in dateColumns }.toSet()
+                    val headings = cells.map(::normalizedBillHeading)
+                    timeColumns = headings.indices.filter { headings[it] in billTimeHeadings }.toSet()
+                    idColumns = headings.indices.filter { identifierHeading.matches(headings[it]) }.toSet()
                     statements = StatementRows(cells.take(width))
                 } else if (badRow) {
                     target.skip("第 $row 行包含公式或无效单元格，已跳过。")

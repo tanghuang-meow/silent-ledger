@@ -88,4 +88,18 @@ class MoneyBoundaryTest {
         assertNull(CurrencyCode.fromCodeOrNull("TW"))
         assertNull(CurrencyCode.fromCodeOrNull("JPY/CNY"))
     }
+
+    @Test fun explicitSettlementRetainsBankFenWhenRoundedRateIsNotReversible() {
+        val foreign = Money(1_000_000L, CurrencyCode.KRW)
+        val quote = FxConverter.fromSettlement(foreign, 533_329L)
+        assertEquals(FxConversionResult(533_329, 5333, "explicit-cny"), quote)
+        assertEquals(533_300L, FxConverter.toCnyFen(foreign, quote.rateToCnyMicros).amountCnyFen)
+    }
+
+    @Test fun nativeAndInvalidSettlementsAreCheckedBeforeConversion() {
+        assertEquals(FxConverter.toCnyFen(Money(1999)), FxConverter.fromSettlement(Money(1999), 1999))
+        assertThrows(IllegalArgumentException::class.java) { FxConverter.fromSettlement(Money(1999), 1998) }
+        assertThrows(IllegalArgumentException::class.java) { FxConverter.fromSettlement(Money(0), 1) }
+        assertThrows(IllegalArgumentException::class.java) { FxConverter.fromSettlement(Money(10, CurrencyCode.USD), 0) }
+    }
 }

@@ -107,4 +107,59 @@ class FallbackDebouncerTest {
         assertNull(session.offer(page(1150, "青山面馆")))
         assertEquals("青山面馆", session.offer(page(1200, "青山面馆"))?.merchant)
     }
+
+    @Test fun fastWalletDoesNotLoseItsSingleFrameWhenStoreReturns() {
+        val wallet = page(0, "示例餐厅", "示例银行储蓄卡(1234)", pkg = "com.eg.android.AlipayGphone")
+        assertNull(session.offer(wallet))
+        // Store receipt explicitly routes back to the wallet, so the store itself is rejected.
+        assertNull(session.offer(page(200, "示例餐厅", "支付宝")))
+        assertEquals("示例银行储蓄卡(1234)", session.flush(700)?.paymentChannel)
+        assertNull(session.flush(900))
+    }
+
+    @Test fun invalidFutureTimestampCannotPoisonSubsequentValidCaptures() {
+        assertNull(session.offer(page(Long.MAX_VALUE, "示例茶店")))
+        assertNull(session.offer(page(10, "示例茶店")))
+        assertEquals("示例茶店", session.flush(510)?.merchant)
+    }
+
+    @Test fun differentKnownCardsAreIndependentEvenForTheSameShopAndAmount() {
+        assertNull(session.offer(page(100, "示例茶店", "示例银行储蓄卡(1234)")))
+        assertEquals("示例银行储蓄卡(1234)", session.flush(600)?.paymentChannel)
+        assertNull(session.offer(page(6200, "示例茶店", "示例银行储蓄卡(5678)")))
+        assertEquals("示例银行储蓄卡(5678)", session.flush(6700)?.paymentChannel)
+        assertNull(session.offer(page(7000, "示例茶店", "示例银行储蓄卡(1234)")))
+        assertNull(session.flush(7500))
+    }
+
+    @Test fun redrawWithGenericChannelCannotDiscardBankTail() {
+        assertNull(session.offer(page(10, "示例茶店", "示例银行储蓄卡(1234)")))
+        assertEquals("示例银行储蓄卡(1234)", session.offer(page(100, "示例茶店", "银行卡"))?.paymentChannel)
+    }
+
+    @Test fun multiplePackagesCanDrainInOrderWithoutReschedulingLaterThanTheFirstDeadline() {
+        val wallet = page(0, "茶店", pkg = "com.eg.android.AlipayGphone")
+        val store = page(70, "饭店")
+        assertEquals(CaptureStage.WAITING, session.offerDiagnosed(wallet).stage)
+        assertEquals(500L, session.nextFlushAtEpochMs)
+        assertNull(session.offer(store))
+        assertEquals(500L, session.nextFlushAtEpochMs)
+        assertEquals(listOf("茶店", "饭店"), session.flushReady(570).map { it.merchant })
+        assertNull(session.nextFlushAtEpochMs)
+        assertEquals(emptyList<String>(), session.flushReady(1000).map { it.merchant })
+    }
+
+    @Test fun diagnosticsReportCooldownAndHistoricalVetoSeparatelyFromEmission() {
+        val frame = page(50, "茶店")
+        val diagnostic = session.offerDiagnosed(frame)
+        assertEquals(AccessibilityParseDiagnostics.diagnose(frame), diagnostic.diagnostic)
+        assertEquals(CaptureStage.WAITING, diagnostic.stage)
+        val confirmed = session.offerDiagnosed(page(60, "茶店"))
+        assertEquals(CaptureStage.EMITTED, confirmed.stage)
+        assertEquals("茶店", confirmed.emitted?.merchant)
+        assertEquals(false, "茶店" in confirmed.toString())
+        assertEquals(CaptureStage.COOLDOWN, session.offerDiagnosed(page(70, "茶店")).stage)
+        assertEquals(CaptureStage.REJECTED, session.offerDiagnosed(page(80).copy(nodes = emptyList())).stage)
+        assertNull(session.nextFlushAtEpochMs)
+    }
 }

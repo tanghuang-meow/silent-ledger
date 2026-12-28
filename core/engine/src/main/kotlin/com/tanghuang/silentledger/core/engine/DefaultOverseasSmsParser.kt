@@ -1,6 +1,7 @@
 package com.tanghuang.silentledger.core.engine
 
 import com.tanghuang.silentledger.core.model.EntryType
+import com.tanghuang.silentledger.core.model.FxConverter
 import com.tanghuang.silentledger.core.model.ParsedTransactionDraft
 import com.tanghuang.silentledger.core.model.SourceType
 import java.text.Normalizer
@@ -14,13 +15,17 @@ import java.text.Normalizer
  */
 class DefaultOverseasSmsParser : OverseasSmsParser {
     override fun parse(sender: String, body: String, receivedAtEpochMs: Long): ParsedTransactionDraft? {
-        if (sender.length !in 1..80 || body.length !in 1..4096 || receivedAtEpochMs < 0) return null
-        val text = normalized(body)
-        val origin = normalized(sender).removePrefix("+86").uppercase()
-        if (origin.isEmpty() || text.length > 4096 || personalPhone.matches(origin) || exclude.containsMatchIn(text)) {
-            return null
-        }
-        val bank = SmsBanks.identify(origin, text)
+        if (sender.length !in 1..80 || body.length !in 1..4096 || receivedAtEpochMs !in 0..253402300799999L) return null
+        val message = normalized(body)
+        val origin = normalized(sender).removePrefix("+86").removePrefix("0086").trim().uppercase()
+        val digits = origin.filter(Char::isDigit)
+        if (origin.isEmpty() || message.length > 4096 ||
+            (digits.length >= 10 && !bankShortCode.matches(digits)) ||
+            credential.containsMatchIn(message) || exclude.containsMatchIn(message)
+        ) return null
+        val bank = SmsBanks.identify(origin, message)
+        // Customer-service instructions are neither refund events nor merchant names.
+        val text = refundHelp.find(message)?.let { message.substring(0, it.range.first) } ?: message
         val tail = cardTail.find(text)?.groupValues?.get(1)
         if (bank == null && !isGenericBankAlert(origin, text, tail)) return null
 
@@ -29,6 +34,15 @@ class DefaultOverseasSmsParser : OverseasSmsParser {
         val type = if (refund != null) EntryType.REFUND else EntryType.EXPENSE
         val amount = SmsAmounts.foreign(text, event.range) ?: return null
         val settled = SmsAmounts.cnyQuote(text) ?: return null
+        val money = amount.money
+        try {
+            if (settled.fen != null) FxConverter.fromSettlement(money, settled.fen)
+            else FxConverter.toCnyFen(money)
+        } catch (_: ArithmeticException) {
+            return null
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
         val party = merchant(text, event.range, amount.range)
         val name = party ?: if (refund != null) "境外退款" else "境外消费"
         val channel = (bank ?: "境外银行卡") + (tail?.let { "(尾号$it)" } ?: "")
@@ -42,7 +56,7 @@ class DefaultOverseasSmsParser : OverseasSmsParser {
             paymentChannel = channel,
             occurredAtEpochMs = receivedAtEpochMs,
             sourceType = SourceType.BANK_SMS_OVERSEAS,
-            fingerprint = stableFingerprint("bank-sms", origin, receivedAtEpochMs.toString(), text),
+            fingerprint = stableFingerprint("bank-sms", origin, receivedAtEpochMs.toString(), message),
             // The preview never includes the raw sender, full card number, balance or free-form footer.
             rawSnippet = redactedSnippet("$channel · $label ${amount.money.toDisplayString()} · $name"),
             confidence = if (party == null || bank == null) 0.75f else 0.95f,
@@ -88,7 +102,14 @@ class DefaultOverseasSmsParser : OverseasSmsParser {
     private companion object {
         val invisible = Regex("""\p{Cf}""")
         val space = Regex("""[\s\p{Z}]+""")
-        val personalPhone = Regex("""1[3-9]\d{9}""")
+        val credential = Regex(
+            """验\s*证\s*码|校\s*验\s*码|动态\s*码|一次性密码|\botp(?=\d|\b)|\b(?:validation|confirmation|authori[sz]ation|use|enter|access)\s+code\b""",
+            RegexOption.IGNORE_CASE,
+        )
+        val refundHelp = Regex(
+            """(?:如需|如有|若需|若要|有关)(?:办理|申请)?(?:退款|退货)|\b(?:for (?:a )?refund|refund policy)\b""",
+            RegexOption.IGNORE_CASE,
+        )
         val bankShortCode = Regex("""(?:95\d{3,8}|106\d{3,17})""")
         val bankName = Regex("""银行|bank|card alerts?""", RegexOption.IGNORE_CASE)
         val cardWord = Regex("""信用卡|借记卡|银行卡|尾号|卡号|\b(?:card|visa|mastercard)\b""", RegexOption.IGNORE_CASE)
@@ -100,11 +121,11 @@ class DefaultOverseasSmsParser : OverseasSmsParser {
         // Reject sensitive, promotional, provisional and unsuccessful messages before inspecting prices.
         val exclude = Regex(
             """验证码|校验码|确认码|授权码|动态(?:口令|码|密码)|安全码|密码|登录|登陆|口令|账单(?:已出|日|生成|出账|通知|金额|汇总)|本期账单|对账单|出账|还款|调额|提额|额度(?:调整|提升|变更|不足)|""" +
-            """拒绝|被拒|未通过|未成功|未完成|失败|不成功|余额不足|资金不足|无效交易|未扣款|超限|受限|冻结|拦截|正在|申请|待确认|待处理|处理中|已受理|预计|预授权|拟于|即将|将于|尝试|请确认|""" +
+            """拒绝|被拒|拒付|未获批准|已取消|已作废|已关闭|交易取消|拟消费|请核实|未通过|未成功|未完成|失败|不成功|余额不足|资金不足|无效交易|未扣款|超限|受限|冻结|拦截|正在|申请|待确认|待处理|处理中|已受理|预计|预授权|拟于|即将|将于|尝试|请确认|""" +
                 """优惠|立减|返现|返利|限时|活动|营销|推广|退订|点击|抽奖|消费满|满\s*(?:[A-Z$¥]{0,4}\s*)?\d+.*(?:减|送|享|返)|送积分|即可|有机会|赢取|奖励|广告|""" +
                 """取款|取现|转账|汇款|换汇|购汇|结汇|手续费扣款|""" +
                 """\b(?:otp|passcode|password|pin|verification|security code|one[- ]time|log[ -]?in|sign[ -]?in|statement|repayment|payment due|payment received|credit limit (?:increase|change)|""" +
-                """failed|unsuccessful|declined|denied|rejected|insufficient|invalid|blocked|not (?:completed|approved|processed|successful|authori[sz]ed)|pending|attempt(?:ed)?|pre[- ]?authori[sz]\w*|""" +
+                """failed|unsuccessful|cancelled|canceled|awaiting approval|declined|denied|rejected|insufficient|invalid|blocked|not (?:completed|approved|processed|successful|authori[sz]ed)|pending|attempt(?:ed)?|pre[- ]?authori[sz]\w*|""" +
                 """offer|promotion|cashback|discount|reward[s]?|withdrawal|transfer|unsubscribe)\b""",
             RegexOption.IGNORE_CASE,
         )
@@ -128,7 +149,7 @@ class DefaultOverseasSmsParser : OverseasSmsParser {
                 """\s+(?:on|via|using|with|for|card|was|has|is|amount|balance|available|ref|dated|at\s+\d)\b)""",
             RegexOption.IGNORE_CASE,
         )
-        val eventPrefix = Regex("""^(?:\s|[:,()【】]|成功|一笔|金额|了|商户|在|于|境外|跨境|POS|of\b|at\b|to\b)+""", RegexOption.IGNORE_CASE)
+        val eventPrefix = Regex("""^(?:\s|[:,()【】]|成功|一笔|金额|了|商户|在|于|境外|跨境|POS|of\b|at\b|to\b){1,32}""", RegexOption.IGNORE_CASE)
         val nonMerchant = Regex(
             """\d{1,4}月|[0-9]:[0-9]|^编号|^地点|^尾号|^境外$|^跨境$|^网上$|^线上$|^POS$|^为$|^一笔|^(?:your|you|the|a|this|of|on|in|at|for|amount|debit|credit|approved|successful|USD|JPY)\b""",
             RegexOption.IGNORE_CASE,

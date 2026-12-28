@@ -2,7 +2,6 @@ package com.tanghuang.silentledger.core.engine
 
 import com.google.re2j.Pattern
 import com.tanghuang.silentledger.core.model.*
-import java.util.UUID
 
 object DefaultCategories {
     const val UNCATEGORIZED = "other"
@@ -55,6 +54,8 @@ class DefaultCategoryRuleEngine : CategoryRuleEngine {
     /** Invalid or unsupported expressions are rejected on save; imported bad patterns never crash ingest. */
     fun validate(rule: CategoryRule) {
         require(rule.id.isNotBlank() && rule.targetCategoryId.isNotBlank())
+        require(rule.id.length <= 4096 && rule.name.length <= 4096 && rule.targetCategoryId.length <= 4096)
+        require(rule.paymentChannelContains.orEmpty().length <= 4096 && rule.targetNote.orEmpty().length <= 16_384)
         require(rule.merchantPattern.length <= 256 && rule.merchantPattern.isNotBlank())
         val start = rule.timeWindowStartMinute
         val end = rule.timeWindowEndMinute
@@ -79,7 +80,7 @@ class DefaultCategoryRuleEngine : CategoryRuleEngine {
     }
 
     fun matches(rule: CategoryRule, draft: ParsedTransactionDraft, timezoneOffsetMinutes: Int = 480): Boolean {
-        if (!rule.enabled || rule.deletedAtEpochMs != null ||
+        if (draft.type == EntryType.IGNORED || !rule.enabled || rule.deletedAtEpochMs != null ||
             (rule.sourceFilter != null && rule.sourceFilter != draft.sourceType) ||
             !draft.paymentChannel.orEmpty().contains(rule.paymentChannelContains.orEmpty().trim(), ignoreCase = true)
         ) return false
@@ -95,7 +96,7 @@ class DefaultCategoryRuleEngine : CategoryRuleEngine {
             val inside = if (start <= end) t in start..end else t >= start || t <= end
             if (!inside) return false
         }
-        val amount = draft.explicitCnyFen ?: draft.resolveFx().amountCnyFen
+        val amount = draft.explicitCnyFen ?: if (draft.originalAmountMinor == 0L) 0L else draft.resolveFx().amountCnyFen
         if (amount !in (rule.minAmountCnyFen ?: 0)..(rule.maxAmountCnyFen ?: Long.MAX_VALUE)) return false
         val value = draft.merchant.trim()
         val needle = rule.merchantPattern.trim()
@@ -109,10 +110,20 @@ class DefaultCategoryRuleEngine : CategoryRuleEngine {
     fun previewCount(rule: CategoryRule, history: Iterable<ParsedTransactionDraft>, timezoneOffsetMinutes: Int = 480) =
         history.count { matches(rule, it, timezoneOffsetMinutes) }
 
-    fun fromEntry(entry: LedgerEntry, pattern: String = entry.merchant, nowEpochMs: Long = System.currentTimeMillis()) =
-        CategoryRule(
-            id = UUID.randomUUID().toString(), name = pattern.trim(), merchantPattern = pattern.trim(),
-            matchMode = if (pattern.trim() == entry.merchant.trim()) MatchMode.EXACT else MatchMode.CONTAINS,
+    /** A subsequent quick edit of the same matcher updates that rule in place.
+     * The reserved ID sorts before the UUIDs emitted by older versions at equal priority. */
+    fun fromEntry(
+        entry: LedgerEntry,
+        pattern: String = entry.merchant,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): CategoryRule {
+        val needle = pattern.trim()
+        require(SourceType.entries.none { it.fallbackMerchant() == needle }) { "平台默认名称不能用于一键商户规则" }
+        val mode = if (needle == entry.merchant.trim()) MatchMode.EXACT else MatchMode.CONTAINS
+        return CategoryRule(
+            id = "!quick-" + stableFingerprint(mode.name, needle.lowercase()),
+            name = needle, merchantPattern = needle, matchMode = mode,
             targetCategoryId = entry.categoryId, createdAtEpochMs = nowEpochMs,
         ).also(::validate)
+    }
 }

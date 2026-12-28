@@ -56,7 +56,10 @@ class RoomLedgerRepository(
         require(targetType != EntryType.IGNORED)
         db.withTransaction {
             val entry = requireNotNull(dao.entry(entryId)).entry
-            if (entry.type == EntryType.IGNORED) pipeline(clock()).restore(entry, targetType)
+            if (entry.type == EntryType.IGNORED) {
+                pipeline(clock()).restore(entry, targetType)
+                dao.checkDashboardRange(entry.occurredAtEpochMs, entry.occurredAtEpochMs)
+            }
         }
     }
     override fun observePendingDuplicates() = dao.pending().map { it.map(ReviewRow::review) }
@@ -71,10 +74,22 @@ class RoomLedgerRepository(
     )
 
     override suspend fun ingestDraft(draft: ParsedTransactionDraft): IngestOutcome =
-        db.withTransaction { pipeline(clock()).ingest(draft) }
+        db.withTransaction {
+            val result = pipeline(clock()).ingest(draft)
+            if (result is IngestOutcome.Inserted && !result.ignored) {
+                dao.checkDashboardRange(draft.occurredAtEpochMs, draft.occurredAtEpochMs)
+            }
+            result
+        }
 
     override suspend fun ingestDrafts(drafts: List<ParsedTransactionDraft>): List<IngestOutcome> =
-        db.withTransaction { pipeline(clock()).ingestAll(drafts) }
+        db.withTransaction {
+            val results = pipeline(clock()).ingestAll(drafts)
+            if (results.any { it is IngestOutcome.Inserted && !it.ignored }) {
+                dao.checkDashboardRange(drafts.minOf { it.occurredAtEpochMs }, drafts.maxOf { it.occurredAtEpochMs })
+            }
+            results
+        }
 
     override suspend fun mergeDuplicate(candidateId: String) = resolve(candidateId, ReviewStatus.MERGED)
     override suspend fun keepBothDuplicate(candidateId: String) = resolve(candidateId, ReviewStatus.KEPT_BOTH)
@@ -88,6 +103,7 @@ class RoomLedgerRepository(
             when (status) {
                 ReviewStatus.KEPT_BOTH -> {
                     pipeline(now).insert(draft, item.pendingFx ?: draft.resolveFx(rates))
+                    dao.checkDashboardRange(draft.occurredAtEpochMs, draft.occurredAtEpochMs)
                     dao.remember(KeptPairRow(item.pairFingerprint, now))
                 }
                 ReviewStatus.MERGED -> pipeline(now).attach(item.existingEntryId, draft)
@@ -99,15 +115,24 @@ class RoomLedgerRepository(
     }
 
     override suspend fun updateEntryCategory(entryId: String, categoryId: String, createRulePattern: String?) {
-        require(categoryId.isNotBlank())
+        require(categoryId.isNotBlank() && categoryId.length <= 4096)
         db.withTransaction {
             val now = clock()
             val updated = requireNotNull(dao.entry(entryId)).entry.copy(
                 categoryId = categoryId, needsCategoryReview = false, updatedAtEpochMs = now,
             )
+            val original = updated.linkedEntryId
+            require(original == null || dao.entry(original)?.entry?.categoryId == categoryId) {
+                "已关联的退款跟随原消费分类，请修改原消费"
+            }
             dao.updateEntry(EntryRow(updated))
+            if (updated.type == EntryType.EXPENSE) dao.categorizeRefunds(listOf(entryId), categoryId, now)
             if (createRulePattern != null) {
-                dao.saveRule(RuleRow(categories.fromEntry(updated, createRulePattern, now)))
+                val rule = categories.fromEntry(updated, createRulePattern, now)
+                dao.saveRule(RuleRow(rule.copy(
+                    createdAtEpochMs = dao.rule(rule.id)?.rule?.createdAtEpochMs ?: now,
+                    updatedAtEpochMs = now,
+                )))
             }
         }
     }
@@ -154,31 +179,39 @@ class RoomLedgerRepository(
         }
     }
 
-    override suspend fun previewRule(rule: CategoryRule) = matchHistory(rule, write = false)
-    override suspend fun applyRuleToHistory(rule: CategoryRule) = matchHistory(rule, write = true)
+    override suspend fun previewRule(rule: CategoryRule) = withContext(Dispatchers.Default) {
+        matchingEntries(rule).size
+    }
 
-    /** Count a multi-source entry just once; match source and channel from the same observation. */
-    private suspend fun matchHistory(rule: CategoryRule, write: Boolean) = db.withTransaction {
-        categories.validate(rule)
+    override suspend fun applyRuleToHistory(rule: CategoryRule) = db.withTransaction {
+        val matches = matchingEntries(rule)
         val now = clock()
-        val observations = dao.sources().map { it.source }.filter { it.deletedAtEpochMs == null }.groupBy { it.entryId }
-        val matches = dao.entries().map { it.entry }.filter { entry ->
-            entry.deletedAtEpochMs == null && entry.type !in setOf(EntryType.IGNORED, EntryType.REFUND) &&
-                observations[entry.id].orEmpty().any { s ->
-                    val draft = ParsedTransactionDraft(
-                        entry.type, entry.originalAmountMinor, entry.currency, entry.amountCnyFen,
-                        s.rawMerchant, s.paymentChannel, s.rawTimestampEpochMs, s.sourceType, fingerprint = s.fingerprint,
-                    )
-                    categories.matches(rule, draft)
-                }
-        }
-        if (write) matches.forEach { e ->
-            dao.updateEntry(EntryRow(e.copy(
-                categoryId = rule.targetCategoryId, needsCategoryReview = false, updatedAtEpochMs = now,
-                note = e.note.ifBlank { rule.targetNote.orEmpty() },
-            )))
+        for ((note, items) in matches.entries.groupBy { it.value }) {
+            items.chunked(500).forEach { batch ->
+                val ids = batch.map { it.key }
+                dao.applyCategory(ids, rule.targetCategoryId, note, now)
+                dao.categorizeRefunds(ids, rule.targetCategoryId, now)
+            }
         }
         matches.size
+    }
+
+    /** One consistent projection, even for read-only previews outside the writer transaction.
+     * Rule filters must match the same observation. Null means leave the existing note intact. */
+    private suspend fun matchingEntries(rule: CategoryRule): Map<String, String?> {
+        categories.validate(rule)
+        val matches = HashMap<String, String?>()
+        for (s in dao.ruleObservations()) {
+            if (s.entryId in matches) continue
+            val draft = ParsedTransactionDraft(
+                s.type, s.originalAmountMinor, s.currency, s.amountCnyFen,
+                s.rawMerchant, s.paymentChannel, s.rawTimestampEpochMs, s.sourceType, fingerprint = s.fingerprint,
+            )
+            if (categories.matches(rule, draft)) {
+                matches[s.entryId] = if (s.note.isBlank()) rule.targetNote else null
+            }
+        }
+        return matches
     }
 
     override suspend fun saveFixedExpense(item: FixedExpenseItem) {
@@ -189,6 +222,7 @@ class RoomLedgerRepository(
                 createdAtEpochMs = dao.fixed(item.id)?.item?.createdAtEpochMs ?: now,
                 updatedAtEpochMs = now, deletedAtEpochMs = null,
             )))
+            dao.checkDashboardRange()
         }
     }
 
