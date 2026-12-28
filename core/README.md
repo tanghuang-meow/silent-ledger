@@ -89,7 +89,7 @@ val safeSummary = result.toString()
 
 `RoomLedgerRepository.create(context)` 自动注册 `SilentLedgerDatabase.MIGRATION_1_2`，自建 Room 实例时需显式注册。v1 升级保留原表和记录，新增两个可空字段及隔离规则表。
 
-`exportBackupJson()` 返回 v2 本地明文 JSON，包含来源、软删记录、隔离记录和规则、预算、全部复核状态与保留指纹。只写入用户选择的文件，勿写日志或上传。用户明确确认替换后再调用 `importBackupJson(json)`。它校验版本、来源、金额和关联关系，再在同一事务内替换数据，返回恢复的有效账单数（不含隔离和软删）。v1 备份仍能恢复，隔离规则回到默认配置。请使用原始导出的 JSON，缺失删除标记、复核关联不完整或金额与冻结汇率矛盾的备份会被拒绝。格式校验无法证明文件来源或防止人为篡改。不要在主线程读取大文件。
+`exportBackupJson()` 返回 v2 本地明文 JSON，包含来源、软删记录、隔离记录和规则、预算、全部复核状态与保留指纹。只写入用户选择的文件，勿写日志或上传。用户明确确认替换后再调用 `importBackupJson(json)`。它校验版本、来源、金额和关联关系，再在同一事务内替换数据，返回恢复的有效账单数（不含隔离和软删）。v1 备份仍能恢复，隔离规则回到默认配置。请使用原始导出的 JSON，缺失删除标记、复核关联不完整或金额与冻结汇率矛盾的备份会被拒绝。单笔草稿和规则备注最多 16,384 个字符，合并备注最多 65,536 个字符。恢复时另行检查待核对草稿的单号字段、备注和列表大小，以免超长记录写入后无法读取。格式校验无法证明文件来源或防止人为篡改。不要在主线程读取大文件。
 
 ```powershell
 .\gradlew.bat :core:model:test :core:engine:test :core:database:testDebugUnitTest :app:assembleDebug

@@ -7,11 +7,16 @@ import com.tanghuang.silentledger.core.model.*
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonTransformingSerializer
+import kotlinx.serialization.json.jsonObject
 import java.time.YearMonth
 
 internal fun FixedExpenseItem.validate() {
     require(id.isNotBlank() && title.isNotBlank() && categoryId.isNotBlank())
     require(dueDayOfMonth in 1..31 && amountCnyFen > 0)
+    require(id.length <= 4096 && title.length <= 4096 && categoryId.length <= 4096)
+    require(matchMerchantKeyword.orEmpty().length <= 4096)
 }
 
 private fun verifyQuote(amount: Long, currency: CurrencyCode, quote: FxConversionResult) {
@@ -25,6 +30,22 @@ private fun verifyQuote(amount: Long, currency: CurrencyCode, quote: FxConversio
     }
 }
 
+// Room stores sparse JSON for an individual draft, while both backup versions encode defaults.
+// Validate each backup review separately, without building a JSON tree for the entire ledger.
+private object BackupReviewSerializer : JsonTransformingSerializer<DuplicateCandidate>(DuplicateCandidate.serializer()) {
+    private val keys = setOf("externalTradeNo", "relatedExternalTradeNo", "merchantOrderNo", "explicitCnyFen", "paymentChannel")
+
+    override fun transformDeserialize(element: JsonElement): JsonElement {
+        val draft = requireNotNull(element.jsonObject["incomingDraft"]).jsonObject
+        require(draft.keys.containsAll(keys)) { "待核对交易信息缺失" }
+        return element
+    }
+}
+
+// Lists become a single TEXT column through Room's converter. Bound the complete column,
+// including the number of empty elements, so it can still be read into a cursor window.
+private fun List<String>.fitsColumn() = size <= 4096 && sumOf { it.length.toLong() } <= 16_384L
+
 private const val FORMAT_VERSION = 2
 private val codec = Json { encodeDefaults = true }
 
@@ -34,7 +55,7 @@ internal data class LedgerBackup(
     val version: Int,
     val entries: List<LedgerEntry>,
     val sources: List<EntrySource>,
-    val reviews: List<DuplicateCandidate>,
+    val reviews: List<@Serializable(with = BackupReviewSerializer::class) DuplicateCandidate>,
     val rules: List<CategoryRule>,
     val fixedExpenses: List<FixedExpenseItem>,
     val keptBoth: List<KeptPairRow>,
@@ -68,7 +89,7 @@ internal data class LedgerBackup(
             val seen = HashSet<String>()
             for (v in this) {
                 val id = key(v)
-                require(id.isNotBlank() && seen.add(id)) { "备份主键缺失或重复" }
+                require(id.isNotBlank() && id.length <= 4096 && seen.add(id)) { "备份主键缺失、过长或重复" }
             }
         }
         entries.unique { it.id }
@@ -104,6 +125,8 @@ internal data class LedgerBackup(
         for (e in entries) {
             require(e.merchant.isNotBlank() && e.merchant.length <= 4096 && e.categoryId.isNotBlank())
             require(e.occurredAtEpochMs in 0..253402300799999L && e.accountName.length <= 1024)
+            require(e.note.length <= MAX_MERGED_NOTE && e.tags.fitsColumn() && e.categoryId.length <= 4096)
+            require(e.fxRateSource.length <= 4096 && e.ignoreReason.orEmpty().length <= 4096)
             require(e.originalAmountMinor >= 0 && e.amountCnyFen >= 0 && e.fxRateToCnyMicros > 0)
             if (e.originalAmountMinor == 0L) require(version >= 2 && e.amountCnyFen == 0L)
             require(e.originalType != EntryType.IGNORED)
@@ -134,7 +157,9 @@ internal data class LedgerBackup(
             val d = review.incomingDraft.checked()
             require(e.currency == d.currency && e.originalAmountMinor == d.originalAmountMinor && e.type == d.type)
             require(d.type != EntryType.IGNORED && d.originalAmountMinor > 0L)
-            require(review.score in 0..100 && review.reasons.isNotEmpty())
+            require(review.score in 0..100 && review.reasons.isNotEmpty() && review.reasons.fitsColumn())
+            require(review.status != ReviewStatus.DISMISSED) { "不支持丢弃待核对交易" }
+            require(review.pendingFx?.rateSource.orEmpty().length <= 4096)
             require(reviewedSources[e.id].orEmpty().any { prior ->
                 prior != d.fingerprint &&
                     DefaultDeduplicationEngine.pairFingerprint(prior, d.fingerprint) == review.pairFingerprint

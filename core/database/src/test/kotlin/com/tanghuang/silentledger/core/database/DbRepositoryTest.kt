@@ -522,4 +522,61 @@ class DbRepositoryTest {
         expectAtomicFailure { importBackupJson(original.copy(reviews = listOf(rekeyed)).encode()) }
         assertEquals(1, observePendingDuplicates().first().size)
     }
+
+    @Test fun missingTradeNumberOfPendingDraftCannotDisableReimportProtection() = exercise {
+        ingestDraft(capture)
+        ingestDraft(ambiguous)
+        val json = exportBackupJson()
+        val withoutOrder = json.replace("\"externalTradeNo\":\"order\",", "")
+        assertNotEquals(json, withoutOrder)
+        expectAtomicFailure { importBackupJson(withoutOrder) }
+        assertTrue(ingestDraft(ambiguous.copy(fingerprint = "changed")) is IngestOutcome.Skipped)
+    }
+
+    @Test fun unsupportedReviewDecisionDoesNotSilentlyDiscardThePayment() = exercise {
+        ingestDraft(capture)
+        ingestDraft(ambiguous)
+        val json = exportBackupJson()
+        val broken = json.replace("\"status\":\"PENDING\"", "\"status\":\"DISMISSED\"")
+        assertNotEquals(json, broken)
+        expectAtomicFailure { importBackupJson(broken) }
+        assertEquals(1, observePendingDuplicates().first().size)
+    }
+
+    @Test fun oversizedBackupNotesAndListsCannotReplaceReadableLedgerRows() = exercise {
+        ingestDraft(bill)
+        val backup = LedgerBackup.decode(exportBackupJson())
+        val original = backup.entries.single()
+        val text = "注".repeat(65_537)
+        for (oversized in listOf(original.copy(note = text), original.copy(tags = listOf(text)),
+            original.copy(tags = List(65_537) { "" }), original.copy(categoryId = text))) {
+            expectAtomicFailure { importBackupJson(backup.copy(entries = listOf(oversized)).encode()) }
+        }
+    }
+
+    @Test fun oversizedRuleCannotWriteLargeNotesToEveryMatchedRow() = exercise {
+        ingestDraft(capture)
+        val rule = CategoryRule("rule", "餐饮", "面馆", targetCategoryId = "food",
+            targetNote = "注".repeat(65_537))
+        expectAtomicFailure { saveCategoryRule(rule) }
+        expectAtomicFailure { applyRuleToHistory(rule) }
+    }
+
+    @Test fun oversizedFixedAndCategoryValuesAreCheckedBeforeSaving() = exercise {
+        val id = (ingestDraft(bill) as IngestOutcome.Inserted).entryId
+        val title = "注".repeat(65_537)
+        expectAtomicFailure { saveFixedExpense(FixedExpenseItem("rent", title, 120000, 14, "home")) }
+        expectAtomicFailure { updateEntryCategory(id, title) }
+    }
+
+    @Test fun mergedNotesCanRetainBothFullLengthOriginalsAcrossRestore() = exercise {
+        val first = "甲".repeat(16_384)
+        val second = "乙".repeat(16_384)
+        ingestDraft(capture.copy(note = first))
+        val store = capture.copy(sourceType = SourceType.MEITUAN_ACCESSIBILITY, note = second, fingerprint = "shop")
+        assertTrue(ingestDraft(store) is IngestOutcome.AttachedToExisting)
+        val json = exportBackupJson()
+        assertEquals(1, importBackupJson(json))
+        assertEquals("$first · $second", observeActiveEntries().first().single().note)
+    }
 }

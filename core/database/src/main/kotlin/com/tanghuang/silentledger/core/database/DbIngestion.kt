@@ -6,11 +6,15 @@ import java.util.UUID
 
 internal fun newId() = UUID.randomUUID().toString()
 
+// A merchant receipt can append its note to a wallet entry with an existing note.
+internal const val MAX_MERGED_NOTE = 65_536
+
 internal fun ParsedTransactionDraft.checked(): ParsedTransactionDraft {
     require(fingerprint.isNotBlank() && fingerprint.length <= 512 && merchant.isNotBlank())
     require(originalAmountMinor >= 0 && occurredAtEpochMs in 0..253402300799999L && confidence in 0f..1f)
     if (originalAmountMinor == 0L) require(explicitCnyFen == null || explicitCnyFen == 0L)
     require(merchant.length <= 4096 && note.length <= 16384 && rawSnippet.length <= 1024)
+    require(ignoreReason.orEmpty().length <= 4096)
     require(listOf(paymentChannel, externalTradeNo, relatedExternalTradeNo, merchantOrderNo).all {
         it == null || it.length <= 1024
     })
@@ -115,6 +119,7 @@ internal class Ingestion(
         val fx = if (d.originalAmountMinor == 0L) {
             FxConversionResult(0, d.currency.defaultRateToCnyMicros, "zero-receipt")
         } else d.resolveFx(rates)
+        require(fx.rateSource.length <= 4096)
         // Zero receipts are separate observations, even if multiple swipes occur within a second.
         // Exact source/trade identity above is still authoritative after a restore or rule change.
         if (d.type == EntryType.IGNORED || d.originalAmountMinor == 0L) {
@@ -191,6 +196,7 @@ internal class Ingestion(
         val note = if (merchantApp && hasWallet && d.note.isNotBlank()) {
             listOf(entry.note, d.note).filter { it.isNotBlank() }.distinct().joinToString(" · ")
         } else entry.note.ifBlank { d.note }
+        require(note.length <= MAX_MERGED_NOTE) { "合并后的备注过长" }
         val revised = if (entry.needsCategoryReview && useIncomingName) categories.categorize(d, rules) else null
         val updated = entry.copy(
             accountName = if (channel.isNotBlank() && prefer) channel else entry.accountName,

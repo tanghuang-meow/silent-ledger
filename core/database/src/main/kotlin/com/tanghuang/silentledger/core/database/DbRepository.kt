@@ -115,7 +115,7 @@ class RoomLedgerRepository(
     }
 
     override suspend fun updateEntryCategory(entryId: String, categoryId: String, createRulePattern: String?) {
-        require(categoryId.isNotBlank())
+        require(categoryId.isNotBlank() && categoryId.length <= 4096)
         db.withTransaction {
             val now = clock()
             val updated = requireNotNull(dao.entry(entryId)).entry.copy(

@@ -54,6 +54,8 @@ class DefaultCategoryRuleEngine : CategoryRuleEngine {
     /** Invalid or unsupported expressions are rejected on save; imported bad patterns never crash ingest. */
     fun validate(rule: CategoryRule) {
         require(rule.id.isNotBlank() && rule.targetCategoryId.isNotBlank())
+        require(rule.id.length <= 4096 && rule.name.length <= 4096 && rule.targetCategoryId.length <= 4096)
+        require(rule.paymentChannelContains.orEmpty().length <= 4096 && rule.targetNote.orEmpty().length <= 16_384)
         require(rule.merchantPattern.length <= 256 && rule.merchantPattern.isNotBlank())
         val start = rule.timeWindowStartMinute
         val end = rule.timeWindowEndMinute
